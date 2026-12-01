@@ -284,7 +284,7 @@ QtObject {
  signal mutationFinished(string requestId,bool success,string message)
  function addEvent(fields) {return "add-"+(++requestSequence)}
  function editEvent(uid,fields,scope,start,id) {return "edit-"+(++requestSequence)}
- function deleteEvent(uid,scope,start,id) {return "delete-"+(++requestSequence)}
+ function deleteCalendarEvent(calendar,uid,scope,start,id) {return "delete-"+(++requestSequence)}
 }
 ''')
     audio_module = tree / 'src/features/audio'

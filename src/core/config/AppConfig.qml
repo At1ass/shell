@@ -127,6 +127,11 @@ Singleton {
             return schemaFile.path
         }
 
+        function stateStatus(): string {
+            return JSON.stringify({ready: root.stateReady, writable: root.stateWritable,
+                dirty: root.stateDirty, error: root.stateError})
+        }
+
         function statePath(): string {
             return root.statePath
         }
@@ -184,7 +189,7 @@ Singleton {
         const automatic = {clock:100,workspaces:90,battery:85,volume:80,network:75,notifications:70,layout:60,tray:50,media:40,weather:30,activewindow:20}
         return widget?.priority ?? automatic[widget?.type] ?? 50
     }
-    readonly property var barWidgets: data.bar?.widgets || []
+    readonly property var barWidgets: data.bar?.widgets ?? _defaults?.bar?.widgets ?? []
 
     readonly property bool overviewShowPreviews: data.overview?.showPreviews ?? true
     readonly property int overviewFirstWorkspace: data.overview?.firstWorkspace ?? 1
@@ -407,69 +412,99 @@ Singleton {
     // === State persistence (state.json) ===
     readonly property string statePath: configDir + "/quickshell/state.json"
     property var stateData: ({})
+    readonly property bool stateReady: _stateLoaded
+    readonly property bool stateWritable: _stateLoaded && _stateReadError === ""
+    readonly property string stateError: _stateReadError || _stateWriteError
+    readonly property bool stateDirty: _stateRevision !== _savedStateRevision
+    signal stateSaveFinished(int revision, bool success)
 
     property bool _stateLoaded: false
-    readonly property bool stateReady: _stateLoaded
-
-    // Writes that arrive before state.json finished loading. Applying them
-    // immediately would merge into an EMPTY stateData; if the save timer then
-    // fired first, the file on disk would be overwritten with that single
-    // section (dock pins / gaming mode / DND destroyed).
+    property string _stateReadError: ""
+    property string _stateWriteError: ""
+    property int _stateRevision: 0
+    property int _savedStateRevision: 0
+    property int _writingStateRevision: 0
     property var _pendingStateWrites: []
 
-    function _flushPendingStateWrites() {
+    function _finishStateLoad(snapshot, error) {
+        _stateReadError = error
+        if (error !== "") console.warn("AppConfig:", error)
+        stateData = snapshot
         const pending = _pendingStateWrites
         _pendingStateWrites = []
-        for (const w of pending) updateState(w.section, w.data)
+        for (const write of pending) _mergeState(write.section, write.data)
+        _stateLoaded = true
+        flushState()
     }
 
     FileView {
         id: stateFile
         watchChanges: false
-
+        atomicWrites: true
         onLoaded: {
+            if (root._stateLoaded) return
             try {
-                root.stateData = JSON.parse(text()) || {}
-            } catch (e) {
-                console.warn("AppConfig: state.json parse failed, starting with empty state:", e)
-                root.stateData = {}
+                const state = JSON.parse(text())
+                if (state === null || Array.isArray(state) || typeof state !== "object")
+                    throw new Error("expected an object")
+                Qt.callLater(root._finishStateLoad, state, "")
+            } catch (error) {
+                Qt.callLater(root._finishStateLoad, {}, "Cannot read state.json: " + error.message)
             }
-            root._stateLoaded = true
-            root._flushPendingStateWrites()
         }
-
         onLoadFailed: error => {
-            // Normal on first run: state.json is created on first write.
-            root.stateData = {}
-            root._stateLoaded = true
-            root._flushPendingStateWrites()
+            if (root._stateLoaded) return
+            Qt.callLater(root._finishStateLoad, {}, error === FileViewError.FileNotFound
+                ? "" : "Cannot read state.json (" + error + ")")
         }
+        // FileView still owns the completed operation during these signals.
+        onSaved: Qt.callLater(root._finishStateWrite, true, "")
+        onSaveFailed: error => Qt.callLater(root._finishStateWrite, false, "Cannot write state.json (" + error + ")")
     }
 
-    Timer {
-        id: stateSaveTimer
-        interval: 500
-        repeat: false
-        onTriggered: {
-            stateFile.setText(JSON.stringify(root.stateData, null, 2))
-        }
+    function _finishStateWrite(success, error) {
+        const revision = _writingStateRevision
+        if (revision === 0) return
+        _writingStateRevision = 0
+        _stateWriteError = error
+        if (success) _savedStateRevision = revision
+        else console.warn("AppConfig:", error)
+        stateSaveFinished(revision, success)
+        if (_stateRevision > revision) flushState()
     }
 
-    function updateState(section, data) {
+    function flushState() {
+        if (!stateWritable || !stateDirty || _writingStateRevision !== 0) return
+        _writingStateRevision = _stateRevision
+        stateFile.setText(JSON.stringify(stateData, null, 2))
+    }
+
+    function _mergeState(section, fields) {
+        const current = Object.assign({}, stateData)
+        const previous = current[section]
+        current[section] = Object.assign({}, previous && typeof previous === "object"
+            && !Array.isArray(previous) ? previous : {}, fields)
+        const revision = ++_stateRevision
+        stateData = current
+        return revision
+    }
+
+    function updateState(section, fields) {
         if (!_stateLoaded) {
-            _pendingStateWrites.push({ section: section, data: data })
-            return
+            _pendingStateWrites.push({ section: section, data: fields })
+            return 0
         }
-        // Assign a NEW top-level object so the `var` property emits stateDataChanged
-        // (reassigning the same reference does not — bindings would not re-evaluate).
-        let current = Object.assign({}, root.stateData || {})
-        current[section] = Object.assign({}, current[section] || {}, data)
-        root.stateData = current
-        stateSaveTimer.restart()
+        const revision = _mergeState(section, fields)
+        flushState()
+        return revision
     }
 
-    Component.onCompleted: {
-        stateFile.path = root.statePath
+    Component.onCompleted: stateFile.path = root.statePath
+    // Quickshell drains FileView writes when the root is destroyed. Submit a
+    // superseding snapshot if the event loop will not deliver the older ack.
+    function finishStateShutdown() {
+        if (stateWritable && stateDirty && _writingStateRevision !== _stateRevision)
+            stateFile.setText(JSON.stringify(stateData, null, 2))
     }
 
     function shouldShowOnMonitor(widgetConfig, monitorName) {

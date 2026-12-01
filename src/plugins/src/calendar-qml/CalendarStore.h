@@ -58,7 +58,7 @@ public slots:
                       QString scopeStr, QDateTime occurrenceStart,
                       QDateTime recurrenceId);
     void deleteEventCmd(QString uid, QString scopeStr, QDateTime occurrenceStart,
-                        QDateTime recurrenceId);
+                        QDateTime recurrenceId, QString calendar = {});
 
 signals:
     void storeRefreshed(QStringList calendars);
@@ -81,10 +81,11 @@ private:
     QVariantMap  eventsByDate(const QDate& from, const QDate& to) const;
 
     // Find master VEVENT by UID. nullptr if not found.
-    const Event* findMaster(const QString& uid) const;
+    const Event* findMaster(const QString& uid, const QString& calendar) const;
 
     // Find an override VEVENT by (UID, RECURRENCE-ID). nullptr if not found.
-    const Event* findOverride(const QString& uid, const QDateTime& recurrenceId) const;
+    const Event* findOverride(const QString& uid, const QDateTime& recurrenceId,
+                              const QString& calendar) const;
 
     QString calendarPath(const QString& name) const;
     QString newIcsPath(const QString& calendarName, const QString& uid) const;
@@ -94,8 +95,7 @@ private:
     bool editAllInPlace(const Event& master, const QVariantMap& fields,
                         QString* errorOut);
 
-    // Edit "this instance" branch — add EXDATE to master, write
-    // override file with RECURRENCE-ID. Both atomic.
+    // Edit "this instance" branch — write an override with RECURRENCE-ID.
     bool editSingleOverride(const Event& master, const QVariantMap& fields,
                             const QDateTime& occurrenceStart,
                             QString* errorOut);
@@ -105,7 +105,6 @@ private:
     // before the given occurrence, and any override at or after that point is
     // dropped with it — otherwise the overrides survive as orphans, because
     // expandRange emits them independently of their master.
-    bool truncateSeriesBefore(const Event& master, const QDateTime& from, QString* errorOut);
     bool deleteFutureOccurrences(const Event& master, const QDateTime& from, QString* errorOut);
     bool editFutureOccurrences(const Event& master, const QVariantMap& fields,
                                const QDateTime& from, QString* errorOut);
@@ -119,11 +118,13 @@ private:
     // (UID, RECURRENCE-ID) inside the override's own file.
     bool editOverrideInPlace(const Event& override_, const QVariantMap& fields,
                              QString* errorOut);
-    bool deleteOverride(const Event& override_, QString* errorOut);
+    bool deleteOverride(const Event& override_, const Event* master, QString* errorOut);
 
-    // Remove every VEVENT of `uid` from `path`; deletes the file when no
-    // VEVENT remains. Used for series deletion incl. orphaned overrides.
-    bool removeUidFromFile(const QString& path, const QString& uid, QString* errorOut);
+    bool changeFutureOccurrences(const Event& master, const QDateTime& from,
+                                 const QVariantMap* fields, QString* errorOut);
+    static void applyMasterFields(icalcomponent* root, icalcomponent* event,
+                                  const Event& master, const QVariantMap& fields,
+                                  bool preserveStartDate);
 
     static std::vector<CalendarInfo> discoverCalendars();
 

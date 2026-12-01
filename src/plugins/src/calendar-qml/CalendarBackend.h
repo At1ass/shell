@@ -73,6 +73,10 @@ public:
                                  const QString& scope = QStringLiteral("all"),
                                  const QDateTime& occurrenceStart = QDateTime(),
                                  const QDateTime& recurrenceId = QDateTime());
+    Q_INVOKABLE QString deleteCalendarEvent(const QString& calendar, const QString& uid,
+                                         const QString& scope = QStringLiteral("all"),
+                                         const QDateTime& occurrenceStart = QDateTime(),
+                                         const QDateTime& recurrenceId = QDateTime());
     Q_INVOKABLE void refresh();
 
 signals:

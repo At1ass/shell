@@ -3,6 +3,24 @@
 Current priorities are summarized below. Dated sections preserve implementation
 history; older plans and acceptance notes can be superseded by later entries.
 
+## Storage and operation correctness — 2026-12-01
+
+Calendar writes target the selected calendar. Title-only edits of a single
+occurrence inherit its dates and write its override in one step. Splits preserve
+recurrence limits, intervals and exceptions, and deletes include overrides
+stored in separate files. Multi-file operations stage writes, check their disk
+preimages and roll back completed steps on a reported failure. The edit form
+waits for the matching result for both saves and deletes.
+
+Notification history protects the original file after a read or validation
+failure and applies the retention limit in timestamp order. Runtime state writes
+start asynchronously and coalesce during a write. Timer notices wait for the
+saved revision. Gaming Mode saves its compositor baseline before applying
+changes, and retains it until restoration succeeds. VPN releases its busy state
+when nmcli fails to start. A partial config inherits the default bar widgets.
+
+Lockscreen process isolation and compositor-confirmed status remain open.
+
 ## Network credential error context — 2026-11-06
 
 Credential-store failures no longer assert a locked keyring for every error.

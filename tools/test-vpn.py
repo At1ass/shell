@@ -127,6 +127,46 @@ TestCase {
     failure=result.returncode or int(any(marker in output for marker in ['QWARN','ReferenceError','TypeError','Unable to assign']))
     if failure: raise SystemExit(failure)
 
+    # Keep fake profiles and exercise the real Quickshell Process.
+    shutil.rmtree(imports / 'Quickshell')
+    model = imports / services / 'connectivity/NativeVpnProfiles.qml'
+    model.write_text(model.read_text().replace(' function refresh()',
+        ' function seed(uuid) {profiles=[{uuid:uuid,name:"Fixture",connected:false,busy:false,state:0}]}\n'
+        ' function refresh()'))
+    runtime = directory / 'runtime'
+    runtime.mkdir(mode=0o700)
+    empty_bin = directory / 'empty-bin'
+    empty_bin.mkdir()
+    probe = directory / 'vpn-spawn.qml'
+    probe.write_text('''import QtQuick
+import Quickshell
+import qs.src.core.services
+Scope {
+    id: root
+    readonly property string uuid: "3630bbf6-a548-41de-9f58-07eafde18739"
+    property bool launched: false
+    Timer { interval: 30; repeat: true; running: true; onTriggered: {
+        if (!VPNService.ready) return
+        if (!root.launched) {
+            VPNService.invoke("seed", [root.uuid])
+            root.launched = VPNService.connect(root.uuid)
+            return
+        }
+        if (VPNService.busy) return
+        if (!VPNService.canRetry || !VPNService.errorMessage.includes("Could not start nmcli"))
+            Qt.exit(1)
+        else Qt.quit()
+    }}
+    Timer { interval: 3500; running: true; onTriggered: Qt.exit(2) }
+}
+''')
+    native_environment = dict(os.environ, XDG_RUNTIME_DIR=str(runtime), QT_QPA_PLATFORM='offscreen',
+                              QML_IMPORT_PATH=str(imports), PATH=str(empty_bin))
+    result = subprocess.run([shutil.which('qs'), '-p', str(probe)], env=native_environment,
+                            capture_output=True, text=True, timeout=5)
+    assert result.returncode == 0, result.stdout + result.stderr
+    print('PASS: real Process spawn failure releases VPN and exposes Retry')
+
 if '--native' not in sys.argv:
     raise SystemExit(0)
 

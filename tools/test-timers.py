@@ -63,6 +63,10 @@ import QtQml
 QtObject {
  property bool ready:true
  property bool stateReady:true
+ property bool stateWritable:true
+ property int revision:0
+ signal stateSaveFinished(int revision, bool success)
+ function flushState() {const pending=revision; Qt.callLater(()=>stateSaveFinished(pending,true))}
  property bool timersEnabled:true
  property bool timerNotify:true
  property int pomodoroWorkMinutes:25
@@ -72,7 +76,7 @@ QtObject {
  property var stateData:({})
  function updateState(section,fields) {
   const next=Object.assign({},stateData)
-  next[section]=Object.assign({},next[section],fields);stateData=next
+  next[section]=Object.assign({},next[section],fields);stateData=next;return ++revision
  }
 }
 ''')
@@ -105,7 +109,7 @@ TestCase {
   service.refresh();compare(service.view.remainingMs,remaining)
   verify(service.resume());AppConfig.updateState("timer",{startedAt:Date.now()-301000});service.refresh()
   compare(service.status,"finished");compare(service.timeText,"0:00")
-  const process=findChild(service,"timerNotification");compare(process.starts,1)
+  const process=findChild(service,"timerNotification");tryCompare(process,"starts",1)
   service.refresh();compare(process.starts,1,"completion is emitted once per persisted run")
   console.info("NOTIFY_ARGV "+JSON.stringify(process.command))
   compare(AppConfig.stateData.unrelated.marker,42)
@@ -115,13 +119,13 @@ TestCase {
   const service=make();verify(service.start(1));compare(service.displayWatchers,0)
   AppConfig.updateState("timer",{elapsedMs:59980});service.refresh()
   tryCompare(service,"status","finished",1000)
-  compare(findChild(service,"timerNotification").starts,1)
+  tryCompare(findChild(service,"timerNotification"),"starts",1)
  }
  function test_expired_countdown_restored_without_replay() {
   const service=make();verify(service.start(1));service.destroy();wait(1)
   AppConfig.updateState("timer",{startedAt:Date.now()-61000})
   const restored=createTemporaryObject(fixture,tests);restored.init()
-  compare(restored.status,"finished");compare(findChild(restored,"timerNotification").starts,1)
+  compare(restored.status,"finished");tryCompare(findChild(restored,"timerNotification"),"starts",1)
   restored.refresh();compare(findChild(restored,"timerNotification").starts,1)
  }
  function test_pomodoro_boundaries_and_large_jump() {
@@ -139,7 +143,7 @@ TestCase {
   const service=make();verify(service.pomodoro())
   AppConfig.updateState("timer",{startedAt:Date.now()-116*60000})
   SessionMonitor.resumed();compare(service.view.phase,"longBreak")
-  const process=findChild(service,"timerNotification");compare(process.starts,1)
+  const process=findChild(service,"timerNotification");tryCompare(process,"starts",1)
   const stored=AppConfig.stateData
   service.destroy();wait(1)
   const restored=createTemporaryObject(fixture,tests);restored.init()

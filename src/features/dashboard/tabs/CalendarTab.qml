@@ -54,6 +54,7 @@ Item {
         if (recurrenceChoice.visible) recurrenceChoice.close()
         else if (eventDialog.visible) eventDialog.requestClose()
     }
+    readonly property bool _calendarWritesAvailable: typeof CalendarBackend["deleteCalendarEvent"] === "function"
     property var selectedDayEvents: CalendarBackend.dayEvents
     Shortcut {
         sequence: "Ctrl+F"
@@ -907,6 +908,10 @@ Item {
         anchors.fill: parent
 
         onEventSaved: (fields) => {
+            if (!root._calendarWritesAvailable) {
+                eventDialog.saveError = "Update the Calendar plugin to save events."
+                return
+            }
             const isEdit = isEditMode && eventData && eventData.uid
             if (isEdit && eventData.isOverride) {
                 // A moved occurrence edits ITS OWN override VEVENT —
@@ -925,15 +930,19 @@ Item {
         }
 
         onEventDeleted: (uid, isRecurring) => {
+            if (!root._calendarWritesAvailable) {
+                eventDialog.saveError = "Update the Calendar plugin to delete events."
+                return
+            }
             if (eventData && eventData.isOverride) {
                 // Deleting a moved occurrence removes the override and
                 // EXDATEs the original slot — never the whole series.
-                CalendarBackend.deleteEvent(uid, "this",
-                                            eventData.start, eventData.recurrenceId)
+                eventDialog.beginSave(CalendarBackend.deleteCalendarEvent(eventData.calendar, uid, "this",
+                    eventData.start, eventData.recurrenceId), true)
             } else if (isRecurring) {
                 recurrenceChoice.askDelete(eventData)
             } else {
-                CalendarBackend.deleteEvent(uid, "all")
+                eventDialog.beginSave(CalendarBackend.deleteCalendarEvent(eventData.calendar, uid), true)
             }
         }
     }
@@ -952,7 +961,7 @@ Item {
             if (intent === "edit") {
                 eventDialog.beginSave(CalendarBackend.editEvent(ev.uid, fields, mode, ev.start))
             } else {
-                CalendarBackend.deleteEvent(ev.uid, mode, ev.start)
+                eventDialog.beginSave(CalendarBackend.deleteCalendarEvent(ev.calendar, ev.uid, mode, ev.start), true)
             }
         }
 

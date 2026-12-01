@@ -80,31 +80,54 @@ Singleton {
         root._operationGeneration = root._generation
         actionProc.command = ["nmcli", "--wait", String(AppConfig.networkAuthenticationTimeout + 30),
             "connection", down ? "down" : "up", "uuid", profile.uuid]
+        startupDeadline.restart()
+        operationDeadline.interval = (AppConfig.networkAuthenticationTimeout + 35) * 1000
+        operationDeadline.restart()
         actionProc.running = true
         return true
     }
+
+    Timer {
+        id: startupDeadline
+        interval: 1500
+        onTriggered: if (!actionProc.running) root._finish(-1, "Could not start nmcli. Check NetworkManager installation.")
+    }
+
+    Timer {
+        id: operationDeadline
+        onTriggered: {
+            if (actionProc.running) actionProc.signal(9)
+            root._finish(3, "VPN operation timed out.")
+        }
+    }
+
+    function _finish(exitCode, detail) {
+        if (!root.busy) return
+        startupDeadline.stop()
+        operationDeadline.stop()
+        root.busyVPN = ""
+        root.refresh()
+        if (!root.enabled || root._operationGeneration !== root._generation) return
+        if (exitCode === 0) {
+            root.clearError()
+            if (!GlobalStates.connectionsOpen) ToastService.success(root._disconnecting ? "VPN disconnected" : "VPN connected")
+            return
+        }
+        root._failedUuid = root._operationUuid
+        root._failedDisconnecting = root._disconnecting
+        root._lastExitCode = exitCode
+        const message = detail || (exitCode === 3 ? "VPN operation timed out."
+            : exitCode === 10 ? "VPN connection is no longer available."
+            : root._disconnecting ? "Could not disconnect VPN."
+            : "VPN connection failed. Check credentials or edit the profile.")
+        root._actionError = root._operationName + ": " + message
+        if (!GlobalStates.connectionsOpen) ToastService.error(root._actionError)
+    }
+
     Process {
         id: actionProc
         objectName: "vpnOperation"
-        onExited: exitCode => {
-            root.busyVPN = ""
-            root.refresh()
-            if (!root.enabled || root._operationGeneration !== root._generation) return
-            if (exitCode === 0) {
-                root.clearError()
-                if (!GlobalStates.connectionsOpen) ToastService.success(root._disconnecting ? "VPN disconnected" : "VPN connected")
-            } else {
-                root._failedUuid = root._operationUuid
-                root._failedDisconnecting = root._disconnecting
-                root._lastExitCode = exitCode
-                const message = exitCode === 3 ? "VPN operation timed out."
-                    : exitCode === 10 ? "VPN connection is no longer available."
-                    : root._disconnecting ? "Could not disconnect VPN."
-                    : "VPN connection failed. Check credentials or edit the profile."
-                root._actionError = root._operationName + ": " + message
-                if (!GlobalStates.connectionsOpen) ToastService.error(root._actionError)
-            }
-        }
+        onExited: exitCode => root._finish(exitCode, "")
     }
     IpcHandler {
         target: "vpn"

@@ -151,8 +151,9 @@ The complete reference is [config.schema.json](config/config.schema.json);
 [default.json](config/default.json) contains all defaults. Both are also installed
 under `/usr/share/at1ass-shell/config/`. Examples below show fields to edit or merge
 into your file, not additional files to load. Use strict JSON: no comments or
-trailing commas. Keep the top-level `"version": 1` from the defaults. An omitted setting uses its individual fallback; arrays such as
-`bar.widgets` replace the whole corresponding list.
+trailing commas. Keep the top-level `"version": 1` from the defaults. Leaving
+`bar.widgets` out uses the bundled widget list. An explicit array replaces the
+whole list, including an empty array.
 
 ### First settings to review
 
@@ -295,6 +296,9 @@ The shell never writes your `config.json`. Runtime selections and toggles live i
 `~/.config/quickshell/state.json` (or its XDG equivalent): wallpapers, dock pin
 order, DND, caffeine, night light and gaming mode. Notification history and launch
 frequency are stored separately. Wi-Fi/Bluetooth/VPN state comes from the system.
+If state or notification history cannot be read, the shell preserves the original
+file and continues with in-memory state. Use
+`at1ass-shell ipc call config stateStatus` to check state-write status.
 Package upgrades do not replace these user files.
 
 ## Start with uwsm
@@ -790,6 +794,12 @@ warnings are cancelled after recovery. `at1ass-shell ipc call power status`
 reports battery state, remaining time and notification delivery diagnostics.
 
 ### Calendar editing
+
+Calendar writes require the matching native Calendar plugin. Edits to one
+occurrence preserve its time and duration when the form leaves them unchanged.
+Series changes are scoped to the selected calendar. When a multi-file change
+fails, the shell rolls back completed steps where possible and reports any
+original files it saved for manual recovery.
 
 Dates use strict local `yyyy-MM-dd` input: impossible days/months are rejected
 rather than silently moved to another date. Field errors explain invalid dates,

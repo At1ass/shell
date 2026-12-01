@@ -1,3 +1,5 @@
+#include <map>
+#include <tuple>
 #include "IcalParser.h"
 
 #include <QtCore/QFile>
@@ -307,15 +309,12 @@ QVariantList expandRange(const std::vector<Event>& events,
     // override at its moved time AND to suppress the master at the
     // original date — RFC 5545 doesn't require EXDATE when an override
     // exists, but Google/Yandex CalDAV clients often omit it.
-    QMap<QString, const Event*> overrideByKey;
-    QSet<QString>               overrideKeys;
+    const auto keyFor = [](const Event& ev, const QDateTime& occurrence) {
+        return std::make_tuple(ev.calendar, ev.uid, occurrence.toMSecsSinceEpoch());
+    };
+    std::map<std::tuple<QString, QString, qint64>, const Event*> overrides;
     for (const Event& ev : events) {
-        if (ev.isOverride()) {
-            const QString k = ev.uid + QLatin1Char('|') +
-                              ev.recurrenceId.toString(Qt::ISODate);
-            overrideByKey.insert(k, &ev);
-            overrideKeys.insert(k);
-        }
+        if (ev.isOverride()) overrides.insert_or_assign(keyFor(ev, ev.recurrenceId), &ev);
     }
 
     icaltimezone* localTz = icaltimezone_get_builtin_timezone(
@@ -355,11 +354,11 @@ QVariantList expandRange(const std::vector<Event>& events,
             const QDateTime occEnd = occStart.addSecs(seriesDuration);
             if (!intersects(occStart, occEnd)) return false;
             if (exdateMatches(ev.exdates, occStart, ev.allDay)) return false;
-            const QString key = ev.uid + QLatin1Char('|') + occStart.toString(Qt::ISODate);
+            const QString key = occStart.toString(Qt::ISODate);
             // Suppress the master at any date carrying a RECURRENCE-ID override,
             // even when the file omits the matching EXDATE — RFC 5545 does not
             // require one and Google/Yandex often leave it out.
-            if (overrideKeys.contains(key)) return false;
+            if (overrides.count(keyFor(ev, occStart))) return false;
             if (emitted.contains(key)) return false;
             emitted.insert(key);
             out.append(ev.toVariantMap(occStart, occEnd));
@@ -500,8 +499,8 @@ QVariantList expandRange(const std::vector<Event>& events,
     }
 
     // Emit overrides at their moved start (skip CANCELLED).
-    for (auto it = overrideByKey.constBegin(); it != overrideByKey.constEnd(); ++it) {
-        const Event* ov = it.value();
+    for (const auto& entry : overrides) {
+        const Event* ov = entry.second;
         if (ov->status == QLatin1String("CANCELLED")) continue;
         if (!ov->start.isValid()) continue;
         if (!intersects(ov->start, ov->end)) continue;

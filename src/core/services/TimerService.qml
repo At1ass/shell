@@ -22,6 +22,7 @@ Singleton {
         return Math.floor(seconds/60)+":"+String(seconds%60).padStart(2,"0")
     }
     property int displayWatchers: 0
+    property var _pendingNotice: null
     function addDisplayWatcher() { ++displayWatchers; refresh() }
     function removeDisplayWatcher() { displayWatchers = Math.max(0,displayWatchers-1) }
     function init() { refresh() }
@@ -31,6 +32,7 @@ Singleton {
         function onStateReadyChanged() { root.refresh() }
         function onReadyChanged() { root.refresh() }
         function onTimersEnabledChanged() { root.refresh() }
+        function onStateSaveFinished(revision, success) { root._stateWritten(revision, success) }
     }
     Connections {
         target: SessionMonitor
@@ -101,21 +103,39 @@ Singleton {
         }
         if (stored.status !== "running") return
         if (view.status === "finished") {
-            AppConfig.updateState("timer",{status:"finished",elapsedMs:view.elapsedMs,startedAt:0})
-            notify("Timer finished", "The countdown is complete.")
+            const revision = AppConfig.updateState("timer",{status:"finished",elapsedMs:view.elapsedMs,startedAt:0})
+            _notifyAfterSave(revision, "Timer finished", "The countdown is complete.")
             return
         }
         if (view.mode === "pomodoro" && view.stage !== stored.notifiedStage) {
             const label = phaseLabel
             const remaining = Math.ceil(view.remainingMs/60000)
-            AppConfig.updateState("timer",{notifiedStage:view.stage})
-            notify("Pomodoro: "+label, remaining+" min remaining in the current stage.")
+            const revision = AppConfig.updateState("timer",{notifiedStage:view.stage})
+            _notifyAfterSave(revision, "Pomodoro: "+label, remaining+" min remaining in the current stage.")
         }
         boundary.interval = Math.min(2147483647,Math.max(1,view.remainingMs))
         boundary.start()
     }
-    function notify(summary, body) {
-        if (AppConfig.timerNotify) notification.send(summary,body,1)
+    function _notifyAfterSave(revision, summary, body) {
+        if (!AppConfig.timerNotify) return
+        if (!AppConfig.stateWritable) {
+            ToastService.warning("Timer state could not be saved. Check state.json.")
+            return
+        }
+        _pendingNotice = {revision: revision, summary: summary, body: body}
+        AppConfig.flushState()
+    }
+    function _stateWritten(revision, success) {
+        const notice = _pendingNotice
+        if (!notice) return
+        if (revision < notice.revision) {
+            AppConfig.flushState()
+            return
+        }
+        _pendingNotice = null
+        if (!AppConfig.timersEnabled || !AppConfig.timerNotify) return
+        if (success) notification.send(notice.summary, notice.body, 1)
+        else ToastService.warning("Timer state could not be saved. Check state.json.")
     }
     DesktopNotification {
         id: notification

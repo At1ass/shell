@@ -1,6 +1,8 @@
 // Calendar parser, store and asynchronous facade regressions. Store/facade
 // filesystem operations are isolated under CALENDAR_QML_TEST_ROOT temporary dirs.
 
+#include "../Atomic.h"
+#include <unistd.h>
 #include <QtTest>
 #include <QtCore/QTemporaryFile>
 #include <QtCore/QTextStream>
@@ -803,6 +805,148 @@ private slots:
         QVERIFY(tail[0].uid != QStringLiteral("split@test"));
         QCOMPARE(tail[0].start.toUTC(), cut);
         QVERIFY(IcalParser::expandRange(tail, QDate(2026, 5, 7), QDate(2026, 5, 9)).size() == 3);
+    }
+
+    void storePartialOccurrenceEditAndCalendarIdentity() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const QString first = tmp.path() + "/work";
+        const QString second = tmp.path() + "/personal";
+        QVERIFY(QDir().mkpath(first));
+        QVERIFY(QDir().mkpath(second));
+        const QByteArray original =
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n"
+            "UID:copied@test\r\nDTSTART:20300107T090000Z\r\nDTEND:20300107T110000Z\r\n"
+            "RRULE:FREQ=WEEKLY;INTERVAL=2;COUNT=5;BYDAY=MO\r\n"
+            "SUMMARY:Original\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        const QString work = first + "/series.ics";
+        const QString personal = second + "/series.ics";
+        writeFile(work, original);
+        writeFile(personal, original);
+        qputenv("CALENDAR_QML_TEST_ROOT", tmp.path().toUtf8());
+        CalendarStore store;
+        QSignalSpy mutations(&store, &CalendarStore::mutationDone);
+        QSignalSpy days(&store, &CalendarStore::dayReady);
+        store.rescanAll();
+        const auto cut = QDateTime::fromString("2030-01-21T09:00:00Z", Qt::ISODate);
+        store.editEventCmd("copied@test", {{"title", "Renamed"}, {"calendar", "work"}},
+                           "this", cut, {});
+        QVERIFY2(mutations.takeFirst()[0].toBool(), "title-only override failed");
+        QFile master(work);
+        QVERIFY(master.open(QIODevice::ReadOnly));
+        QCOMPARE(master.readAll(), original);
+        store.requestDay(cut.toLocalTime().date());
+        const auto events = days.takeFirst()[1].toList();
+        QCOMPARE(events.size(), 2);
+        for (const auto& event : events) {
+            const auto row = event.toMap();
+            QCOMPARE(row.value("start").toDateTime(), cut);
+            QCOMPARE(row.value("end").toDateTime(), cut.addSecs(7200));
+            QCOMPARE(row.value("title").toString(), row.value("calendar") == "work" ? "Renamed" : "Original");
+        }
+        store.deleteEventCmd("copied@test", "all", {}, {});
+        QVERIFY(!mutations.takeFirst()[0].toBool());
+        store.deleteEventCmd("copied@test", "all", {}, {}, "work");
+        QVERIFY(mutations.takeFirst()[0].toBool());
+        QVERIFY(!QFile::exists(work));
+        QVERIFY(QFile::exists(personal));
+        qunsetenv("CALENDAR_QML_TEST_ROOT");
+    }
+
+    void storeFuturePreservesRuleAndProcessesExternalOverrides() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const QString dir = tmp.path() + "/test";
+        QVERIFY(QDir().mkpath(dir));
+        const QString master = dir + "/series.ics";
+        const QString moved = dir + "/moved.ics";
+        writeFile(master,
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n"
+            "UID:series@test\r\nDTSTART:20300107T090000Z\r\nDTEND:20300107T110000Z\r\n"
+            "RRULE:FREQ=WEEKLY;INTERVAL=2;COUNT=5;BYDAY=MO\r\n"
+            "SUMMARY:Original\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n");
+        writeFile(moved,
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n"
+            "UID:series@test\r\nRECURRENCE-ID:20300204T090000Z\r\n"
+            "DTSTART:20300207T140000Z\r\nDTEND:20300207T160000Z\r\n"
+            "SUMMARY:Moved\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n");
+        qputenv("CALENDAR_QML_TEST_ROOT", tmp.path().toUtf8());
+        CalendarStore store;
+        QSignalSpy mutations(&store, &CalendarStore::mutationDone);
+        store.rescanAll();
+        const auto cut = QDateTime::fromString("2030-01-21T09:00:00Z", Qt::ISODate);
+        store.editEventCmd("series@test", {{"title", "Renamed"}, {"calendar", "test"}, {"recurrence", "weekly"}},
+                           "future", cut, {});
+        QVERIFY(mutations.takeFirst()[0].toBool());
+        std::vector<Event> all;
+        for (const auto& file : QDir(dir).entryList({"*.ics"})) {
+            const auto parsed = IcalParser::parseFile(dir + "/" + file, "test");
+            all.insert(all.end(), parsed.begin(), parsed.end());
+        }
+        QCOMPARE(countInRange(all, QDate(2030, 1, 1), QDate(2030, 6, 1)), 5);
+        const auto tail = std::find_if(all.cbegin(), all.cend(), [](const Event& ev) { return ev.title == "Renamed"; });
+        QVERIFY(tail != all.cend());
+        QVERIFY(tail->rruleRaw.contains("INTERVAL=2"));
+        QVERIFY(tail->rruleRaw.contains("COUNT=4"));
+        store.deleteEventCmd(tail->uid, "future",
+            QDateTime::fromString("2030-02-04T09:00:00Z", Qt::ISODate), {}, "test");
+        QVERIFY(mutations.takeFirst()[0].toBool());
+        QVERIFY(!QFile::exists(moved));
+        QVERIFY(QFile::exists(master));
+        qunsetenv("CALENDAR_QML_TEST_ROOT");
+    }
+
+    void stagingFailureLeavesOriginalFiles() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const auto first = tmp.filePath("first.ics");
+        const auto blocker = tmp.filePath("not-a-directory");
+        writeFile(first, "old");
+        writeFile(blocker, "blocker");
+        QString error;
+        QVERIFY(!Atomic::applyChanges({{first, QByteArray("old"), QByteArray("new")},
+                                      {blocker + "/tail.ics", std::nullopt, QByteArray("tail")}}, &error));
+        QVERIFY(!error.isEmpty());
+        QFile actual(first);
+        QVERIFY(actual.open(QIODevice::ReadOnly));
+        QCOMPARE(actual.readAll(), QByteArray("old"));
+    }
+
+    void storeOverrideDeleteRestoresOnSecondChangeFailure() {
+        if (::getuid() == 0) QSKIP("requires ordinary filesystem permissions");
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const auto masterDir = tmp.filePath("test/a");
+        const auto overrideDir = tmp.filePath("test/z");
+        QVERIFY(QDir().mkpath(masterDir));
+        QVERIFY(QDir().mkpath(overrideDir));
+        const auto master = masterDir + "/series.ics";
+        const auto moved = overrideDir + "/moved.ics";
+        const QByteArray original =
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n"
+            "UID:series@test\r\nDTSTART:20300107T090000Z\r\nDTEND:20300107T110000Z\r\n"
+            "RRULE:FREQ=DAILY\r\nSUMMARY:Series\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        writeFile(master, original);
+        writeFile(moved,
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n"
+            "UID:series@test\r\nRECURRENCE-ID:20300108T090000Z\r\n"
+            "DTSTART:20300108T140000Z\r\nDTEND:20300108T160000Z\r\n"
+            "SUMMARY:Moved\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n");
+        qputenv("CALENDAR_QML_TEST_ROOT", tmp.path().toUtf8());
+        CalendarStore store;
+        QSignalSpy mutations(&store, &CalendarStore::mutationDone);
+        store.rescanAll();
+        const auto permissions = QFile::permissions(overrideDir);
+        QVERIFY(QFile::setPermissions(overrideDir, QFileDevice::ReadOwner | QFileDevice::ExeOwner));
+        store.deleteEventCmd("series@test", "this", {},
+                             QDateTime::fromString("2030-01-08T09:00:00Z", Qt::ISODate), "test");
+        QVERIFY(QFile::setPermissions(overrideDir, permissions));
+        qunsetenv("CALENDAR_QML_TEST_ROOT");
+        QVERIFY(!mutations.takeFirst()[0].toBool());
+        QVERIFY(QFile::exists(moved));
+        QFile actual(master);
+        QVERIFY(actual.open(QIODevice::ReadOnly));
+        QCOMPARE(actual.readAll(), original);
     }
 
     void storeSeriesEditKeepsAnchorDate() {

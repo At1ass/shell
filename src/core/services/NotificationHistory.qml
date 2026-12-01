@@ -14,7 +14,7 @@ import qs.src.core.config
 // adds entries via `add(data)`; close-reason tagging is optional via
 // `tagCloseReason(internalId, reason)`.
 //
-// Persistence: JsonAdapter writes ${configHome}/quickshell/notification-
+// Persistence: FileView writes ${configHome}/quickshell/notification-
 // history.json on every mutation (debounced 200ms). On startup the file
 // is reloaded; entries older than `notificationHistoryTTLDays` are
 // filtered out at load time, and an hourly timer prunes ongoing.
@@ -36,11 +36,33 @@ Singleton {
     onMaxHistoryChanged: if (_loadDone) _trimHistory()
 
     function _trimHistory() {
-        while (historyList.count > maxHistory) {
-            const entry = historyList.get(historyList.count - 1)
+        const excess = historyList.count - maxHistory
+        if (excess <= 0) return
+        const cutoffRows = []
+        if (excess === 1) {
+            let oldest = 0
+            let oldestTimestamp = historyList.get(0).timestamp
+            for (let row = 1; row < historyList.count; row++) {
+                const timestamp = historyList.get(row).timestamp
+                if (timestamp <= oldestTimestamp) {
+                    oldest = row
+                    oldestTimestamp = timestamp
+                }
+            }
+            cutoffRows.push(oldest)
+        } else {
+            const rows = Array.from({length: historyList.count}, (_, row) => ({
+                row: row, timestamp: historyList.get(row).timestamp
+            }))
+            rows.sort((a, b) => b.timestamp - a.timestamp || a.row - b.row)
+            for (const entry of rows.slice(maxHistory)) cutoffRows.push(entry.row)
+            cutoffRows.sort((a, b) => b - a)
+        }
+        for (const row of cutoffRows) {
+            const entry = historyList.get(row)
             if (entry.unread && unreadCount > 0) unreadCount--
             _forgetEntryState(entry.notificationId)
-            historyList.remove(historyList.count - 1)
+            historyList.remove(row)
         }
         _invalidateGroupIndex()
         save()
@@ -80,7 +102,7 @@ Singleton {
         return true
     }
     function _startRestore() {
-        const present = ({})
+        const present = Object.create(null)
         for (let i = 0; i < historyList.count; i++) present[historyList.get(i).notificationId] = true
         _restoreQueue = _undoEntries.filter(entry => !present[entry.notificationId])
         if (!_restoreQueue.length) commitClear()
@@ -171,7 +193,7 @@ Singleton {
     // Map of appName -> bool. Reading _groupVersion creates a binding
     // dependency, so callers re-evaluate isGroupExpanded() when the
     // map mutates via toggleGroupExpanded().
-    property var _expandedGroups: ({})
+    property var _expandedGroups: Object.create(null)
     property int _groupVersion: 0
 
     function isGroupExpanded(appName) {
@@ -183,13 +205,13 @@ Singleton {
     }
     // Keep view state by ID, outside delegates that ListView destroys.
     // Only collapsed entries need storage; the default is expanded.
-    property var _collapsedEntries: ({})
+    property var _collapsedEntries: Object.create(null)
 
     function isEntryExpanded(id) { return root._collapsedEntries[id] !== true }
 
     function setEntryExpanded(id, expanded) {
         if (!id || isEntryExpanded(id) === expanded) return
-        const collapsed = Object.assign({}, root._collapsedEntries)
+        const collapsed = Object.assign(Object.create(null), root._collapsedEntries)
         if (expanded) delete collapsed[id]
         else collapsed[id] = true
         root._collapsedEntries = collapsed
@@ -197,7 +219,7 @@ Singleton {
 
     function _forgetEntryState(id) {
         if (root._collapsedEntries[id] === undefined) return
-        const collapsed = Object.assign({}, root._collapsedEntries)
+        const collapsed = Object.assign(Object.create(null), root._collapsedEntries)
         delete collapsed[id]
         root._collapsedEntries = collapsed
     }
@@ -220,10 +242,10 @@ Singleton {
     // per group: the centre's section delegate asks for count AND icon for
     // every group, and both used to walk the whole model, so rendering N groups
     // over n rows cost O(N·n) on every single add, remove or prune.
-    property var _groupIndex: ({})
+    property var _groupIndex: Object.create(null)
 
     function _rebuildGroupIndex() {
-        const idx = ({})
+        const idx = Object.create(null)
         for (let i = 0; i < historyList.count; i++) {
             const item = historyList.get(i)
             const name = item.appName || ""
@@ -368,8 +390,8 @@ Singleton {
                 ids.push(historyList.get(i).notificationId)
             _batchClearQueue = ids
         }
-        root._collapsedEntries = ({})
-        root._expandedGroups = ({})
+        root._collapsedEntries = Object.create(null)
+        root._expandedGroups = Object.create(null)
         root._groupVersion++
     }
 
@@ -394,108 +416,128 @@ Singleton {
 
     // ── Persistence ──────────────────────────────────────────────
 
+    property string persistenceError: ""
+    property bool _canPersist: false
+    property var _historyText: null
+    property string _historyReadError: ""
+
     FileView {
         id: historyFileView
-        path: historyFile
+        path: root.historyFile
         printErrors: false
-        onLoaded: { root._historyReceived = true; if (!root._loadDone) root._load() }
-        onLoadFailed: error => {
-            if (error === 2) writeAdapter()   // FileNotFound: create it
-            // Use the same readiness gate when the file is absent/unreadable.
+        atomicWrites: true
+        onLoaded: {
+            if (root._loadDone) return
+            root._historyText = text()
             root._historyReceived = true
             root._load()
         }
-
-        // Quickshell's qmltypes omit the FileViewAdapter base type.
-        // Suppress only that metadata warning for this adapter declaration.
-        // qmllint disable unresolved-type
-        JsonAdapter {
-            id: historyAdapter
-            property var notifications: []
-            property var undoEntries: []
-            property real undoDeadline: 0
-            property bool restoreRequested: false
-            property var clearingIds: []
+        onLoadFailed: error => {
+            if (root._loadDone) return
+            if (error !== FileViewError.FileNotFound)
+                root._historyReadError = "Cannot read notification history (" + error + ")"
+            root._historyReceived = true
+            root._load()
         }
-        // qmllint enable unresolved-type
+        onSaved: root.persistenceError = ""
+        onSaveFailed: error => root._reportPersistenceError("Cannot write notification history (" + error + ")")
     }
-
-    Component.onCompleted: historyFileView.reload()
 
     Timer {
         id: saveTimer
         interval: 200
         repeat: false
-        onTriggered: _persist()
+        onTriggered: root._persist()
     }
 
-    function save() { saveTimer.restart() }
+    function _reportPersistenceError(message) {
+        persistenceError = message
+        console.warn("NotificationHistory:", message)
+    }
+
+    function save() { if (_canPersist) saveTimer.restart() }
 
     function _persist() {
-        try {
-            const items = []
-            for (let i = 0; i < historyList.count; i++) items.push(_persistentEntry(_entryAt(i)))
-            historyAdapter.undoEntries = _undoEntries.map(entry => _persistentEntry(entry))
-            historyAdapter.undoDeadline = _undoDeadline
-            historyAdapter.restoreRequested = _restoreRequested
-            historyAdapter.clearingIds = _batchClearQueue.slice()
-            historyAdapter.notifications = items
-            historyFileView.writeAdapter()
-        } catch (err) {
-            console.warn("NotificationHistory: persist failed:", err)
-        }
+        if (!_canPersist) return
+        const items = []
+        for (let i = 0; i < historyList.count; i++) items.push(_persistentEntry(_entryAt(i)))
+        historyFileView.setText(JSON.stringify({
+            notifications: items,
+            undoEntries: _undoEntries.map(entry => _persistentEntry(entry)),
+            undoDeadline: _undoDeadline,
+            restoreRequested: _restoreRequested,
+            clearingIds: _batchClearQueue
+        }))
+    }
+
+    function _rows(value) {
+        if (value === undefined) return []
+        if (!Array.isArray(value)) throw new Error("expected an array of notifications")
+        return value.map(entry => {
+            if (!entry || Array.isArray(entry) || typeof entry !== "object"
+                    || typeof (entry.notificationId ?? entry.id) !== "string"
+                    || typeof (entry.appName ?? "") !== "string"
+                    || typeof (entry.image ?? "") !== "string"
+                    || !Number.isFinite(entry.timestamp ?? 0)
+                    || !Array.isArray(entry.actions ?? []))
+                throw new Error("invalid notification entry")
+            return _normaliseEntry(entry)
+        })
     }
 
     function _load() {
-        if (!AppConfig.ready || !_historyReceived) return
+        if (!AppConfig.ready || !_historyReceived || _loadDone) return
         try {
-            historyList.clear()
-            root._collapsedEntries = ({})
-            const ttl = AppConfig.notificationHistoryTTLDays
-            const cutoff = ttl > 0 ? Date.now() - (ttl * 24 * 60 * 60 * 1000) : 0
-            const pending = Array.from(historyAdapter.undoEntries ?? [])
-            const hidden = ({})
-            for (const entry of pending) hidden[entry.notificationId] = true
-            for (const id of Array.from(historyAdapter.clearingIds ?? [])) hidden[id] = true
-            _undoDeadline = Math.min(historyAdapter.undoDeadline || 0, Date.now() + AppConfig.notificationClearUndoTimeout)
-            _restoreRequested = historyAdapter.restoreRequested && pending.length > 0
-            _undoEntries = (_restoreRequested || _undoDeadline > Date.now())
-                ? pending.filter(entry => !cutoff || entry.timestamp >= cutoff).slice(0,maxHistory).map(entry => _normaliseEntry(entry)) : []
-            const all = (historyAdapter.notifications || []).filter(entry => !hidden[entry.notificationId])
-            const items = cutoff > 0 ? all.filter(i => (i.timestamp || 0) >= cutoff) : all
+            if (_historyReadError !== "") throw new Error(_historyReadError)
+            const snapshot = _historyText === null ? {} : JSON.parse(_historyText)
+            if (!snapshot || Array.isArray(snapshot) || typeof snapshot !== "object")
+                throw new Error("expected a history object")
 
+            const ttl = AppConfig.notificationHistoryTTLDays
+            const cutoff = ttl > 0 ? Date.now() - ttl * 86400000 : 0
+            const pending = _rows(snapshot.undoEntries)
+            const clearingIds = snapshot.clearingIds ?? []
+            if (!Array.isArray(clearingIds)) throw new Error("invalid pending clear")
+            const hidden = new Set(pending.map(entry => entry.notificationId).concat(clearingIds))
+            const deadline = Math.min(snapshot.undoDeadline || 0, Date.now() + AppConfig.notificationClearUndoTimeout)
+            const restoring = snapshot.restoreRequested === true && pending.length > 0
+            const items = _rows(snapshot.notifications)
+                .filter(entry => !hidden.has(entry.notificationId) && entry.timestamp >= cutoff)
+                .sort((a, b) => b.timestamp - a.timestamp).slice(0, maxHistory)
+            let ordered = items
             if (AppConfig.notificationGroupByApp) {
-                const groups = {}
-                const order = []
+                const groups = new Map()
                 for (const item of items) {
                     const name = item.appName || "Unknown"
-                    if (!groups[name]) { groups[name] = []; order.push(name) }
-                    groups[name].push(item)
+                    if (!groups.has(name)) groups.set(name, [])
+                    groups.get(name).push(item)
                 }
-                order.sort((a, b) => {
-                    const aMax = Math.max(...groups[a].map(i => i.timestamp || 0))
-                    const bMax = Math.max(...groups[b].map(i => i.timestamp || 0))
-                    return bMax - aMax
-                })
-                for (const name of order) {
-                    groups[name].sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0))
-                    for (const item of groups[name]) historyList.append(_normaliseEntry(item))
-                }
-            } else {
-                for (const item of items) historyList.append(_normaliseEntry(item))
+                ordered = []
+                for (const group of groups.values())
+                    for (const entry of group) ordered.push(entry)
             }
-        } catch (err) {
-            console.warn("NotificationHistory: load failed:", err)
+
+            historyList.clear()
+            for (const item of ordered) historyList.append(item)
+            _undoDeadline = deadline
+            _restoreRequested = restoring
+            _undoEntries = (restoring || deadline > Date.now())
+                ? pending.filter(entry => entry.timestamp >= cutoff).slice(0, maxHistory) : []
+            _canPersist = true
+            if (_restoreRequested) _startRestore()
+            else refreshUndo()
+            if (items.length < (snapshot.notifications?.length ?? 0) || pending.length !== _undoEntries.length)
+                save()
+        } catch (error) {
+            _reportPersistenceError("Cannot load notification history: " + error.message)
         }
+        _historyText = null
         _recountUnread()
         _rebuildGroupIndex()
         _loadDone = true
-        _trimHistory()
-        if (_restoreRequested) _startRestore()
-        else refreshUndo()
         const pending = _pendingAdds
         _pendingAdds = []
-        for (const d of pending) add(d)
+        for (const entry of pending) add(entry)
     }
 
     function _normaliseEntry(item) {
@@ -505,7 +547,7 @@ Singleton {
             "id": id,
             // notifId only matters while the notification is still live, which
             // it never is after a reload — 0 marks "actions no longer usable".
-            "notifId": item.notifId ?? 0,
+            "notifId": 0,
             "count": item.count ?? 1,
             "unread": item.unread ?? false,
             "summary": item.summary || "",
@@ -593,20 +635,20 @@ Singleton {
             const count = Math.min(8, queue.length)
             for (let i = 0; i < count; i++) {
                 const id = queue.shift()
-                for (let r = 0; r < historyList.count; r++) {
-                    if (historyList.get(r).notificationId === id) {
-                        if (historyList.get(r).unread && root.unreadCount > 0) root.unreadCount--
+                for (let r = 0; r < root.historyList.count; r++) {
+                    if (root.historyList.get(r).notificationId === id) {
+                        if (root.historyList.get(r).unread && root.unreadCount > 0) root.unreadCount--
                         root._forgetEntryState(id)
-                        historyList.remove(r)
+                        root.historyList.remove(r)
                         break
                     }
                 }
             }
             root._batchClearQueue = queue
-            _invalidateGroupIndex()
+            root._invalidateGroupIndex()
             if (queue.length === 0) {
                 if (root._restoreRequested) root._startRestore()
-                save()
+                root.save()
             }
         }
     }

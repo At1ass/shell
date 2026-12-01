@@ -212,6 +212,170 @@ QtObject {
             server.shutdown()
 
 
+def check_persistence():
+    with tempfile.TemporaryDirectory(prefix='shell-persistence-') as name:
+        tree = Path(name)
+        shutil.copytree(ROOT / 'config', tree / 'config')
+        shutil.copytree(ROOT / 'src/core/config', tree / 'src/core/config')
+        services = tree / 'src/core/services'
+        services.mkdir(parents=True)
+        for service in ('NotificationHistory', 'GamingModeService'):
+            shutil.copy2(ROOT / f'src/core/services/{service}.qml', services)
+        (services / 'qmldir').write_text('module qs.src.core.services\n' + ''.join(
+            f'singleton {service} 1.0 {service}.qml\n'
+            for service in ('NotificationHistory', 'GamingModeService', 'GlobalStates', 'ToastService')))
+        (services / 'GlobalStates.qml').write_text(
+            'pragma Singleton\nimport QtQml\nQtObject { function closeAllPanels() {} }\n')
+        (services / 'ToastService.qml').write_text('''pragma Singleton
+import QtQml
+QtObject { function info(message, duration) {} function warning(message) {} }
+''')
+        user_dir = tree / 'xdg/quickshell'
+        user_dir.mkdir(parents=True)
+        runtime = tree / 'runtime'
+        runtime.mkdir(mode=0o700)
+        helpers = tree / 'bin'
+        helpers.mkdir()
+        state = user_dir / 'state.json'
+        history = user_dir / 'notification-history.json'
+        config = user_dir / 'config.json'
+        config.write_text(json.dumps({
+            'version': 1, 'bar': {'margin': 31},
+            'notifications': {'maxHistory': 3, 'popup': {'timeout': 4200}},
+            'gamingMode': {'hyprland': {'disableAnimations': True, 'disableBlur': False,
+                'disableShadows': False, 'gaps': 0, 'rounding': -1}}
+        }))
+        fake = helpers / 'hyprctl'
+        fake.write_text(r'''#!/usr/bin/python3
+import json
+import os
+from pathlib import Path
+import sys
+if sys.argv[1] == "-j":
+    if os.environ["MODE"] == "gaming-read-failed":
+        sys.exit(1)
+    print(json.dumps({"bool": True} if sys.argv[3].endswith(":enabled") else {"css": "2 2 2 2"}))
+else:
+    state = json.loads(Path(os.environ["FIXTURE_STATE"]).read_text())["gamingMode"]
+    with Path(os.environ["FIXTURE_OPERATIONS"]).open("a") as log:
+        log.write(json.dumps({"command": sys.argv[2], "state": state}) + "\n")
+    for command in sys.argv[2].split(";"):
+        print("ok")
+''')
+        fake.chmod(0o755)
+        env = dict(os.environ, XDG_RUNTIME_DIR=str(runtime), XDG_CONFIG_HOME=str(user_dir.parent),
+                   XDG_CACHE_HOME=str(tree / 'cache'), QT_QPA_PLATFORM='offscreen',
+                   PATH=str(helpers) + os.pathsep + os.environ['PATH'],
+                   FIXTURE_STATE=str(state), FIXTURE_OPERATIONS=str(tree / 'operations'))
+        env.pop('WAYLAND_DISPLAY', None)
+        probe = tree / 'shell.qml'
+        probe.write_text('''import QtQuick
+import Quickshell
+import qs.src.core.config
+import qs.src.core.services
+Scope {
+    id: root
+    readonly property string mode: Quickshell.env("MODE")
+    property int step: 0
+    Component.onDestruction: AppConfig.finishStateShutdown()
+    function check(ok, text) {
+        if (!ok) { console.warn("FAIL", text); Qt.exit(1); throw new Error(text) }
+    }
+    Timer { interval: 25; running: true; repeat: true; onTriggered: {
+        if (!AppConfig.ready || !AppConfig.stateReady) return
+        if (root.mode === "state-shutdown" || root.mode === "state-invalid") {
+            root.check(AppConfig.stateWritable === (root.mode === "state-shutdown"), "state write guard")
+            root.check(AppConfig.barWidgets.length === 11, "inherit bar widgets")
+            root.check(AppConfig.notificationTimeoutNormal === 4200 && AppConfig.notificationPopupMargin === 31,
+                       "preserve inherited timeout and legacy margin")
+            AppConfig.updateState("timer", {status: "running"})
+            AppConfig.updateState("timer", {status: "paused"})
+            Qt.quit()
+        } else if (root.mode === "state-empty-widgets") {
+            root.check(AppConfig.barWidgets.length === 0, "explicit empty bar")
+            Qt.quit()
+        } else if (root.mode === "history-invalid" || root.mode === "history-limit") {
+            if (!NotificationHistory._loadDone) return
+            if (root.mode === "history-invalid") {
+                root.check(NotificationHistory.persistenceError !== "", "history read error")
+                NotificationHistory.add({notificationId:"new", timestamp:Date.now(), appName:"New"})
+                NotificationHistory._persist()
+            } else {
+                const rows = NotificationHistory.historyList
+                root.check(rows.count === 3 && rows.get(0).summary === "newest"
+                    && rows.get(1).summary === "second" && rows.get(2).summary === "third", "retention before grouping")
+                root.check(NotificationHistory.getGroupCount("constructor") === 1, "arbitrary group name")
+                NotificationHistory._persist()
+            }
+            Qt.quit()
+        } else if (root.step === 0) {
+            root.step = 1
+            GamingModeService.enableGamingMode()
+        } else if (!GamingModeService.busy) {
+            if (root.mode === "gaming-read-failed") {
+                root.check(!GamingModeService.gamingModeActive && GamingModeService.errorMessage !== "", "getoption failure")
+                Qt.quit()
+            } else if (root.step === 1) {
+                root.check(GamingModeService.gamingModeActive, "applied gaming mode: " + GamingModeService.errorMessage)
+                root.step = 2
+                GamingModeService.disableGamingMode()
+            } else {
+                root.check(!GamingModeService.gamingModeActive && !AppConfig.stateData.gamingMode.active,
+                           "restore and clear")
+                Qt.quit()
+            }
+        }
+    }}
+    Timer { interval: 7000; running: true; onTriggered: { console.warn("FAIL timeout"); Qt.exit(1) } }
+}
+''')
+
+        def run_case(mode):
+            result = subprocess.run(['qs', '-p', str(probe)], env=dict(env, MODE=mode),
+                                    capture_output=True, text=True, timeout=9)
+            output = result.stdout + result.stderr
+            if result.returncode != 0 and (tree / 'operations').exists():
+                output += (tree / 'operations').read_text()
+            assert result.returncode == 0 and 'FAIL' not in output, output
+
+        state.write_text('{"keep":{"marker":42}}')
+        run_case('state-shutdown')
+        assert json.loads(state.read_text()) == {'keep': {'marker': 42}, 'timer': {'status': 'paused'}}
+        for original in ('{"keep":', '"not an object"'):
+            state.write_text(original)
+            run_case('state-invalid')
+            assert state.read_text() == original
+        config_data = json.loads(config.read_text())
+        config_data['bar']['widgets'] = []
+        config.write_text(json.dumps(config_data))
+        run_case('state-empty-widgets')
+        for original in ('{"notifications": [', '{"notifications": [null]}'):
+            history.write_text(original)
+            run_case('history-invalid')
+            assert history.read_text() == original
+        now = int(time.time() * 1000)
+        rows = [dict(notificationId=str(index), summary=title, appName=app, timestamp=now-index)
+                for index, (title, app) in enumerate((
+                    ('newest', 'constructor'), ('second', 'B'), ('third', 'C'), ('oldest', 'constructor')))]
+        history.write_text(json.dumps({'notifications': rows}))
+        run_case('history-limit')
+        assert [row['summary'] for row in json.loads(history.read_text())['notifications']] == ['newest', 'second', 'third']
+        state.write_text('{}')
+        run_case('gaming-read-failed')
+        assert not (tree / 'operations').exists()
+        run_case('gaming-success')
+        apply, restore = map(json.loads, (tree / 'operations').read_text().splitlines())
+        assert apply['state']['savedState'] == {
+            'animations:enabled': 'true', 'general:gaps_in': '2 2 2 2', 'general:gaps_out': '2 2 2 2'}
+        assert apply['command'] == 'keyword animations:enabled false;keyword general:gaps_in 0;keyword general:gaps_out 0'
+        assert restore['state']['restoring']
+        assert restore['command'] == ('keyword animations:enabled true;'
+                                      'keyword general:gaps_in 2 2 2 2;keyword general:gaps_out 2 2 2 2')
+        assert json.loads(state.read_text())['gamingMode']['savedState'] == {}
+        print('PASS: state shutdown, corrupt file preservation, config inheritance, history retention and Gaming Mode recovery')
+
+
 if __name__ == '__main__':
     check_compiler_contract()
     run()
+    check_persistence()

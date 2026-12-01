@@ -8,6 +8,9 @@
 #include <QtCore/QString>
 #include <QtCore/QByteArray>
 
+#include <optional>
+#include <vector>
+
 namespace Atomic {
 
 // Returns true on success. On failure, the original file at `path` is
@@ -15,5 +18,15 @@ namespace Atomic {
 bool writeFile(const QString& path,
                const QByteArray& bytes,
                QString* errorOut = nullptr);
+
+struct FileChange {
+    QString path;
+    std::optional<QByteArray> before;
+    std::optional<QByteArray> after;
+};
+
+// Stage all writes, check the preimages, and roll back committed changes
+// if a later commit fails. An absent value represents an absent file.
+bool applyChanges(const std::vector<FileChange>& changes, QString* errorOut);
 
 } // namespace Atomic

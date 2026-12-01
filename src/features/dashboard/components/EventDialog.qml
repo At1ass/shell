@@ -69,8 +69,10 @@ Dialog {
     property string pendingSaveId: ""
     readonly property bool saving: pendingSaveId !== ""
     property string saveError: ""
+    property bool deleting: false
     property bool _completed: false
-    function beginSave(requestId) {
+    function beginSave(requestId, deleteOperation) {
+        deleting = deleteOperation === true
         if (!requestId) { saveError = "Could not start saving. Try again."; return }
         if (!visible || opacity < 1) open()
         pendingSaveId = requestId
@@ -109,7 +111,10 @@ Dialog {
             startTime: allDayMode ? "" : _timeError(startTimeField.text, sd),
             endTime: allDayMode ? "" : _timeError(endTimeField.text, ed),
             until: recurrenceCombo.currentIndex !== 0 && untilField.text ? _dateError(untilField.text) : "",
-            calendar: calendarCombo.currentText ? "" : "No calendar is available"
+            calendar: root.isEditMode && root.eventData?.calendar
+                && !CalendarBackend.calendars.includes(root.eventData.calendar)
+                ? "The original calendar is no longer available"
+                : calendarCombo.currentText ? "" : "No calendar is available"
         }
         if (allDayMode && ed && _storageEnd(ed).getFullYear() > 9999) errors.endDate = "Choose an all-day end date before 9999-12-31"
         if (sd && ed && ed.getTime() < sd.getTime()) errors.endDate = "End date must not precede start date"
@@ -188,6 +193,7 @@ Dialog {
         if (saving) return
         _completed = false
         saveError = ""
+        deleting = false
         isEditMode = editMode
         eventData = data
         selectedDate = date || new Date()
@@ -257,7 +263,7 @@ Dialog {
             : []
 
         const fields = {
-            calendar:    calendarCombo.currentText || "",
+            calendar:    isEditMode ? (eventData?.calendar || calendarCombo.currentText) : calendarCombo.currentText,
             title:       titleField.text.trim(),
             description: descriptionField.text.trim(),
             location:    locationField.text.trim(),
@@ -663,13 +669,9 @@ Dialog {
                     iconName: "delete"
                     iconSize: Tokens.iconSize.large
                     iconColor: Theme.error
-                    onClicked: {
-                        if (root.eventData && root.eventData.uid) {
-                            root.eventDeleted(root.eventData.uid,
-                                              root.eventData.isRecurringMaster === true)
-                            root.close()
-                        }
-                    }
+                    enabled: !root.saving && !root._completed
+                    onClicked: if (root.eventData?.uid)
+                        root.eventDeleted(root.eventData.uid, root.eventData.isRecurringMaster === true)
                 }
 
                 Item { Layout.fillWidth: true }
@@ -682,12 +684,16 @@ Dialog {
 
                 MaterialButton {
                     id: saveButton
-                    text: root.saving ? "Saving…" : root.saveError ? "Retry" : root.isEditMode ? "Save" : "Add"
+                    text: root.saving ? (root.deleting ? "Deleting…" : "Saving…")
+                        : root.saveError ? (root.deleting ? "Retry deletion" : "Retry")
+                        : root.isEditMode ? "Save" : "Add"
                     variant: "filled"
-                    enabled: root._isValid && !root.saving && !root._completed
+                    enabled: (root.deleting || root._isValid) && !root.saving && !root._completed
                     onClicked: {
                         root.saveError = ""
-                        root.eventSaved(root._buildFields())
+                        if (root.deleting && root.eventData?.uid)
+                            root.eventDeleted(root.eventData.uid, root.eventData.isRecurringMaster === true)
+                        else root.eventSaved(root._buildFields())
                     }
                 }
             }

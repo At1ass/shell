@@ -14,6 +14,7 @@
 #include <libical/ical.h>
 
 #include <functional>
+#include <map>
 #include <algorithm>
 
 namespace {
@@ -79,8 +80,7 @@ void clearRrule(icalcomponent* vevent) {
 }
 
 // Locate the override VEVENT (UID + RECURRENCE-ID) inside a parsed VCALENDAR.
-// Matching is minute-precise: RECURRENCE-ID may round-trip through different
-// zones between parse cycles.
+// Compare occurrence instants after resolving the property timezone.
 icalcomponent* findOverrideVevent(icalcomponent* root, const QString& uid,
                                   const QDateTime& recurrenceId) {
     for (icalcomponent* ve = icalcomponent_get_first_component(root, ICAL_VEVENT_COMPONENT);
@@ -89,10 +89,10 @@ icalcomponent* findOverrideVevent(icalcomponent* root, const QString& uid,
         if (!rid) continue;
         if (QString::fromUtf8(icalcomponent_get_uid(ve)) != uid) continue;
         icaltimetype t = icalproperty_get_recurrenceid(rid);
+        if (auto* zone = icalproperty_get_first_parameter(rid, ICAL_TZID_PARAMETER))
+            t.zone = IcalParser::resolveTimezone(QString::fromUtf8(icalparameter_get_tzid(zone)), root);
         const QDateTime dt = IcalParser::icalTimeToQDateTime(t);
-        // Compare INSTANTS, not local fields — the two sides may carry
-        // different zone representations of the same moment.
-        if (dt.isValid() && qAbs(dt.secsTo(recurrenceId)) < 60)
+        if (dt == recurrenceId)
             return ve;
     }
     return nullptr;
@@ -107,6 +107,85 @@ icalcomponent* findMasterVevent(icalcomponent* root, const QString& uid) {
     }
     return nullptr;
 }
+
+QDateTime propertyDate(icalproperty* property, icaltimetype value, icalcomponent* root) {
+    if (auto* zone = icalproperty_get_first_parameter(property, ICAL_TZID_PARAMETER))
+        value.zone = IcalParser::resolveTimezone(QString::fromUtf8(icalparameter_get_tzid(zone)), root);
+    return IcalParser::icalTimeToQDateTime(value);
+}
+
+void removeEvent(icalcomponent* root, icalcomponent* event) {
+    icalcomponent_remove_component(root, event);
+    icalcomponent_free(event);
+}
+
+bool addExdate(icalcomponent* root, icalcomponent* event, const Event& master,
+               const QDateTime& occurrence) {
+    for (auto* p = icalcomponent_get_first_property(event, ICAL_EXDATE_PROPERTY);
+         p; p = icalcomponent_get_next_property(event, ICAL_EXDATE_PROPERTY)) {
+        const auto existing = propertyDate(p, icalproperty_get_exdate(p), root);
+        if (existing == occurrence || (master.allDay && existing.date() == occurrence.date()))
+            return true;
+    }
+    auto* property = icalproperty_new_exdate(IcalParser::qDateTimeToIcalTime(occurrence, master.allDay));
+    if (!property) return false;
+    icalcomponent_add_property(event, property);
+    return true;
+}
+
+struct CalendarChanges {
+    struct File {
+        QByteArray before;
+        ical::ComponentPtr root;
+    };
+
+    std::map<QString, File> files;
+
+    icalcomponent* load(const QString& path, QString* error) {
+        const auto found = files.find(path);
+        if (found != files.end()) return found->second.root.get();
+        QFile input(path);
+        if (!input.open(QIODevice::ReadOnly)) {
+            if (error) *error = QStringLiteral("Cannot read ") + path;
+            return nullptr;
+        }
+        auto bytes = input.readAll();
+        auto root = IcalParser::parseToComponent(bytes);
+        if (!root || input.error() != QFileDevice::NoError) {
+            if (error) *error = QStringLiteral("Cannot parse ") + path;
+            return nullptr;
+        }
+        return files.emplace(path, File{std::move(bytes), std::move(root)}).first->second.root.get();
+    }
+
+    bool commit(QString* error, const QString& newPath = {}, icalcomponent* newRoot = nullptr) const {
+        std::vector<Atomic::FileChange> changes;
+        if (newRoot) {
+            const auto bytes = IcalParser::serializeComponent(newRoot).toUtf8();
+            if (bytes.isEmpty() || newPath.isEmpty()) {
+                if (error) *error = QStringLiteral("Cannot prepare the new calendar file");
+                return false;
+            }
+            changes.push_back({newPath, std::nullopt, bytes});
+        }
+        for (const auto& [path, file] : files) {
+            std::optional<QByteArray> after;
+            auto* root = file.root.get();
+            for (auto* child = icalcomponent_get_first_component(root, ICAL_ANY_COMPONENT);
+                 child; child = icalcomponent_get_next_component(root, ICAL_ANY_COMPONENT)) {
+                if (icalcomponent_isa(child) == ICAL_VTIMEZONE_COMPONENT) continue;
+                after = IcalParser::serializeComponent(root).toUtf8();
+                if (after->isEmpty()) {
+                    if (error) *error = QStringLiteral("Cannot serialize ") + path;
+                    return false;
+                }
+                break;
+            }
+            changes.push_back({path, file.before, std::move(after)});
+        }
+        return Atomic::applyChanges(changes, error);
+    }
+};
 
 } // namespace
 
@@ -281,22 +360,28 @@ QVariantMap CalendarStore::eventsByDate(const QDate& from, const QDate& to) cons
     return out;
 }
 
-const Event* CalendarStore::findMaster(const QString& uid) const {
-    for (const Event& ev : m_events)
-        if (ev.uid == uid && !ev.isOverride()) return &ev;
-    return nullptr;
+const Event* CalendarStore::findMaster(const QString& uid, const QString& calendar) const {
+    const Event* match = nullptr;
+    for (const Event& ev : m_events) {
+        if (ev.uid != uid || ev.isOverride() || (!calendar.isEmpty() && ev.calendar != calendar)) continue;
+        if (match) return nullptr;
+        match = &ev;
+    }
+    return match;
 }
 
-const Event* CalendarStore::findOverride(const QString& uid,
-                                         const QDateTime& recurrenceId) const {
+const Event* CalendarStore::findOverride(const QString& uid, const QDateTime& recurrenceId,
+                                         const QString& calendar) const {
     if (!recurrenceId.isValid()) return nullptr;
+    const Event* match = nullptr;
     for (const Event& ev : m_events) {
-        if (ev.uid != uid || !ev.isOverride()) continue;
-        // Compare INSTANTS, not local fields — zone representations differ.
-        if (qAbs(ev.recurrenceId.secsTo(recurrenceId)) < 60)
-            return &ev;
+        if (ev.uid != uid || !ev.isOverride() || (!calendar.isEmpty() && ev.calendar != calendar)
+                || ev.recurrenceId != recurrenceId)
+            continue;
+        if (match) return nullptr;
+        match = &ev;
     }
-    return nullptr;
+    return match;
 }
 
 QString CalendarStore::calendarPath(const QString& name) const {
@@ -350,12 +435,13 @@ void CalendarStore::editEventCmd(QString uid, QVariantMap fields,
                                  QDateTime recurrenceId) {
     QString error;
     bool ok = false;
+    const QString calendar = fields.value(QStringLiteral("calendar")).toString();
 
     // A valid recurrenceId addresses an OVERRIDE (moved occurrence): edit
     // it in its own file. Falling through to the master here is what used
     // to corrupt whole series when editing a moved instance.
     if (recurrenceId.isValid()) {
-        if (const Event* ov = findOverride(uid, recurrenceId)) {
+        if (const Event* ov = findOverride(uid, recurrenceId, calendar)) {
             ok = editOverrideInPlace(*ov, fields, &error);
             if (ok) rescanAll();
             emit mutationDone(ok, error);
@@ -366,9 +452,9 @@ void CalendarStore::editEventCmd(QString uid, QVariantMap fields,
         return;
     }
 
-    const Event* master = findMaster(uid);
+    const Event* master = findMaster(uid, calendar);
     if (!master) {
-        error = QStringLiteral("Event not found: ") + uid;
+        error = QStringLiteral("Event not found or ambiguous: ") + uid;
     } else {
         EditScope scope = EditScope::All;
         if (!editScopeFromString(scopeStr, &scope)) {
@@ -386,15 +472,13 @@ void CalendarStore::editEventCmd(QString uid, QVariantMap fields,
         } else {
             ok = editAllInPlace(*master, fields, &error);
         }
-        if (ok) {
-            rescanAll();
-        }
+        rescanAll();
     }
     emit mutationDone(ok, error);
 }
 
 void CalendarStore::deleteEventCmd(QString uid, QString scopeStr, QDateTime occurrenceStart,
-                                   QDateTime recurrenceId) {
+                                   QDateTime recurrenceId, QString calendar) {
     QString error;
     bool ok = false;
 
@@ -402,14 +486,16 @@ void CalendarStore::deleteEventCmd(QString uid, QString scopeStr, QDateTime occu
     // the override VEVENT and adds an EXDATE at the ORIGINAL time on the
     // master, so the occurrence does not reappear.
     if (recurrenceId.isValid()) {
-        if (const Event* ov = findOverride(uid, recurrenceId)) {
-            const Event ovCopy = *ov;   // rescan invalidates pointers
-            ok = deleteOverride(ovCopy, &error);
-            if (ok) {
-                if (const Event* master = findMaster(uid))
-                    deleteSingleOccurrence(*master, ovCopy.recurrenceId, nullptr);
-                rescanAll();
-            }
+        if (const Event* ov = findOverride(uid, recurrenceId, calendar)) {
+            const Event* master = findMaster(uid, ov->calendar);
+            const auto masters = std::count_if(m_events.begin(), m_events.end(), [&](const Event& item) {
+                return item.uid == uid && item.calendar == ov->calendar && !item.isOverride();
+            });
+            if (masters > 1)
+                error = QStringLiteral("Calendar series is ambiguous: ") + uid;
+            else
+                ok = deleteOverride(*ov, master, &error);
+            rescanAll();
         } else {
             error = QStringLiteral("Override not found: ") + uid;
         }
@@ -417,9 +503,9 @@ void CalendarStore::deleteEventCmd(QString uid, QString scopeStr, QDateTime occu
         return;
     }
 
-    const Event* master = findMaster(uid);
+    const Event* master = findMaster(uid, calendar);
     if (!master) {
-        error = QStringLiteral("Event not found: ") + uid;
+        error = QStringLiteral("Event not found or ambiguous: ") + uid;
     } else {
         EditScope scope = EditScope::All;
         if (!editScopeFromString(scopeStr, &scope)) {
@@ -435,9 +521,7 @@ void CalendarStore::deleteEventCmd(QString uid, QString scopeStr, QDateTime occu
         } else {
             ok = deleteWholeSeries(*master, &error);
         }
-        if (ok) {
-            rescanAll();
-        }
+        rescanAll();
     }
     emit mutationDone(ok, error);
 }
@@ -466,6 +550,18 @@ bool CalendarStore::editAllInPlace(const Event& master, const QVariantMap& field
         return false;
     }
 
+    applyMasterFields(root.get(), ve, master, fields, true);
+    const QString text = IcalParser::serializeComponent(root.get());
+    if (text.isEmpty()) {
+        if (errorOut) *errorOut = QStringLiteral("Serialise failed");
+        return false;
+    }
+    return Atomic::writeFile(master.sourceFile, text.toUtf8(), errorOut);
+}
+
+void CalendarStore::applyMasterFields(icalcomponent* root, icalcomponent* ve,
+                                      const Event& master, const QVariantMap& fields,
+                                      bool preserveStartDate) {
     // Mutate ONLY the fields present in the map — an absent key means
     // "leave as is", so a partial edit cannot blank other fields.
     if (fields.contains(QStringLiteral("title")))
@@ -491,7 +587,7 @@ bool CalendarStore::editAllInPlace(const Event& master, const QVariantMap& field
     // date) — writing it verbatim would rebase DTSTART to the viewed
     // occurrence and silently drop every earlier occurrence. A series-wide
     // edit may only adjust the time of day and the duration.
-    if (master.isMaster() && !allDay && start.isValid()) {
+    if (preserveStartDate && master.isMaster() && !allDay && start.isValid()) {
         const qint64 duration = end.isValid() ? start.secsTo(end)
                                               : master.start.secsTo(master.end);
         start = QDateTime(master.start.date(), start.time(), start.timeRepresentation());
@@ -501,8 +597,8 @@ bool CalendarStore::editAllInPlace(const Event& master, const QVariantMap& field
     // Preserve the AUTHORING zone: rewriting a TZID=Europe/X series as UTC
     // re-anchors every occurrence and shifts the series by an hour after
     // the next DST transition.
-    if (start.isValid()) setDtInAuthoringZone(ve, ICAL_DTSTART_PROPERTY, start, allDay, master.timezone, root.get());
-    if (end.isValid())   setDtInAuthoringZone(ve, ICAL_DTEND_PROPERTY,   end,   allDay, master.timezone, root.get());
+    if (start.isValid()) setDtInAuthoringZone(ve, ICAL_DTSTART_PROPERTY, start, allDay, master.timezone, root);
+    if (end.isValid())   setDtInAuthoringZone(ve, ICAL_DTEND_PROPERTY,   end,   allDay, master.timezone, root);
 
     // CATEGORIES: clear + re-add
     if (fields.contains(QStringLiteral("categories"))) {
@@ -539,7 +635,8 @@ bool CalendarStore::editAllInPlace(const Event& master, const QVariantMap& field
         // Recurrence keyword unchanged, but UNTIL might have changed.
         // Update UNTIL on the existing RRULE if user provided one.
         QDate newUntil = fields.value(QStringLiteral("recurrenceUntil")).toDate();
-        if (newUntil != master.recurrenceUntil) {
+        if ((preserveStartDate || fields.contains(QStringLiteral("recurrenceUntil")))
+                && newUntil != master.recurrenceUntil) {
             // Read existing rule, modify UNTIL, write back
             icalproperty* rp = icalcomponent_get_first_property(ve, ICAL_RRULE_PROPERTY);
             if (rp) {
@@ -568,12 +665,6 @@ bool CalendarStore::editAllInPlace(const Event& master, const QVariantMap& field
     if (lm) icalproperty_set_lastmodified(lm, now);
     else icalcomponent_add_property(ve, icalproperty_new_lastmodified(now));
 
-    const QString text = IcalParser::serializeComponent(root.get());
-    if (text.isEmpty()) {
-        if (errorOut) *errorOut = QStringLiteral("Serialise failed");
-        return false;
-    }
-    return Atomic::writeFile(master.sourceFile, text.toUtf8(), errorOut);
 }
 
 // Replace DTSTART/DTEND keeping the event's authoring zone semantics:
@@ -688,303 +779,266 @@ bool CalendarStore::editOverrideInPlace(const Event& override_, const QVariantMa
 
 // Remove every VEVENT with `uid` from `path`. Deletes the file when no
 // VEVENT remains, otherwise rewrites it atomically.
-bool CalendarStore::removeUidFromFile(const QString& path, const QString& uid,
-                                      QString* errorOut)
-{
-    QFile in(path);
-    if (!in.open(QIODevice::ReadOnly | QIODevice::Text)) {
-        if (errorOut) *errorOut = QStringLiteral("Cannot read ") + path;
+bool CalendarStore::deleteOverride(const Event& override_, const Event* master, QString* errorOut) {
+    CalendarChanges changes;
+    auto* root = changes.load(override_.sourceFile, errorOut);
+    if (!root) return false;
+    auto* event = findOverrideVevent(root, override_.uid, override_.recurrenceId);
+    if (!event) {
+        if (errorOut) *errorOut = QStringLiteral("Override no longer exists");
         return false;
     }
-    QByteArray data = in.readAll();
-    in.close();
-
-    ical::ComponentPtr root = IcalParser::parseToComponent(data);
-    if (!root) {
-        if (errorOut) *errorOut = QStringLiteral("Parse error in ") + path;
-        return false;
-    }
-
-    int remaining = 0;
-    icalcomponent* ve = icalcomponent_get_first_component(root.get(), ICAL_VEVENT_COMPONENT);
-    while (ve) {
-        icalcomponent* next = icalcomponent_get_next_component(root.get(), ICAL_VEVENT_COMPONENT);
-        if (QString::fromUtf8(icalcomponent_get_uid(ve)) == uid) {
-            icalcomponent_remove_component(root.get(), ve);
-            icalcomponent_free(ve);
-        } else {
-            ++remaining;
-        }
-        ve = next;
-    }
-
-    if (remaining == 0) {
-        if (!QFile::remove(path)) {
-            if (errorOut) *errorOut = QStringLiteral("Cannot delete ") + path;
+    if (master) {
+        auto* masterRoot = changes.load(master->sourceFile, errorOut);
+        if (!masterRoot) return false;
+        auto* series = findMasterVevent(masterRoot, master->uid);
+        if (!series || !addExdate(masterRoot, series, *master, override_.recurrenceId)) {
+            if (errorOut) *errorOut = QStringLiteral("Cannot prepare the original occurrence exclusion");
             return false;
         }
-        return true;
     }
-
-    const QString text = IcalParser::serializeComponent(root.get());
-    if (text.isEmpty()) {
-        if (errorOut) *errorOut = QStringLiteral("Serialise failed");
-        return false;
-    }
-    return Atomic::writeFile(path, text.toUtf8(), errorOut);
-}
-
-bool CalendarStore::deleteOverride(const Event& override_, QString* errorOut) {
-    // The override may share its file with other VEVENTs (same-file
-    // overrides from CalDAV exports) — remove just this VEVENT.
-    QFile in(override_.sourceFile);
-    if (!in.open(QIODevice::ReadOnly | QIODevice::Text)) {
-        if (errorOut) *errorOut = QStringLiteral("Cannot read ") + override_.sourceFile;
-        return false;
-    }
-    QByteArray data = in.readAll();
-    in.close();
-
-    ical::ComponentPtr root = IcalParser::parseToComponent(data);
-    if (!root) {
-        if (errorOut) *errorOut = QStringLiteral("Parse error in ") + override_.sourceFile;
-        return false;
-    }
-    icalcomponent* ve = findOverrideVevent(root.get(), override_.uid, override_.recurrenceId);
-    if (!ve) {
-        if (errorOut) *errorOut = QStringLiteral("Override VEVENT not found");
-        return false;
-    }
-    icalcomponent_remove_component(root.get(), ve);
-    icalcomponent_free(ve);
-
-    if (!icalcomponent_get_first_component(root.get(), ICAL_VEVENT_COMPONENT)) {
-        if (!QFile::remove(override_.sourceFile)) {
-            if (errorOut) *errorOut = QStringLiteral("Cannot delete ") + override_.sourceFile;
-            return false;
-        }
-        return true;
-    }
-
-    const QString text = IcalParser::serializeComponent(root.get());
-    if (text.isEmpty()) {
-        if (errorOut) *errorOut = QStringLiteral("Serialise failed");
-        return false;
-    }
-    return Atomic::writeFile(override_.sourceFile, text.toUtf8(), errorOut);
+    removeEvent(root, event);
+    return changes.commit(errorOut);
 }
 
 bool CalendarStore::editSingleOverride(const Event& master, const QVariantMap& fields,
-                                       const QDateTime& occurrenceStart, QString* errorOut)
-{
-    // Step 1 — add EXDATE to master file
-    if (!deleteSingleOccurrence(master, occurrenceStart, errorOut)) return false;
-
-    // Step 2 — write override file (new VEVENT with same UID + RECURRENCE-ID)
-    QVariantMap fx = fields;
-    fx.insert(QStringLiteral("uid"), master.uid);
-    fx.insert(QStringLiteral("recurrenceId"), occurrenceStart);
-    fx.insert(QStringLiteral("recurrence"), QStringLiteral("none"));
-    fx.remove(QStringLiteral("recurrenceUntil"));
-
-    const QString text = IcalParser::buildIcsString(fx);
-    if (text.isEmpty()) {
-        if (errorOut) *errorOut = QStringLiteral("Build failed for override");
+                                       const QDateTime& occurrenceStart, QString* errorOut) {
+    if (std::any_of(m_events.cbegin(), m_events.cend(), [&](const Event& ev) {
+            return ev.calendar == master.calendar && ev.uid == master.uid
+                && ev.isOverride() && ev.recurrenceId == occurrenceStart;
+        })) {
+        if (errorOut) *errorOut = QStringLiteral("This occurrence already has an override; reopen it to edit");
         return false;
     }
-    const QString uniqueUid = master.uid + QStringLiteral("-override-")
-                            + occurrenceStart.toString(QStringLiteral("yyyyMMddhhmm"));
-    const QString path = newIcsPath(master.calendar, uniqueUid);
-    if (path.isEmpty()) {
-        if (errorOut) *errorOut = QStringLiteral("Calendar path not resolvable");
-        return false;
-    }
-    return Atomic::writeFile(path, text.toUtf8(), errorOut);
-}
-
-bool CalendarStore::truncateSeriesBefore(const Event& master, const QDateTime& from,
-                                         QString* errorOut)
-{
-    QFile in(master.sourceFile);
-    if (!in.open(QIODevice::ReadOnly | QIODevice::Text)) {
-        if (errorOut) *errorOut = QStringLiteral("Cannot read ") + master.sourceFile;
-        return false;
-    }
-    const QByteArray data = in.readAll();
-    in.close();
-
-    ical::ComponentPtr root = IcalParser::parseToComponent(data);
-    if (!root) {
-        if (errorOut) *errorOut = QStringLiteral("Parse error in ") + master.sourceFile;
-        return false;
-    }
-    icalcomponent* ve = findMasterVevent(root.get(), master.uid);
-    if (!ve) {
-        if (errorOut) *errorOut = QStringLiteral("Master VEVENT not found: ") + master.uid;
-        return false;
-    }
-    icalproperty* rrule = icalcomponent_get_first_property(ve, ICAL_RRULE_PROPERTY);
-    if (!rrule) {
-        if (errorOut) *errorOut = QStringLiteral("Not a recurring series: ") + master.uid;
-        return false;
-    }
-
-    struct icalrecurrencetype* rule = icalproperty_get_rrule(rrule);   // borrowed
-    if (!rule) {
-        if (errorOut) *errorOut = QStringLiteral("Unreadable RRULE: ") + master.uid;
-        return false;
-    }
-
-    // UNTIL is INCLUSIVE, so it must land strictly before the cut. An all-day
-    // series stops on the previous DAY; a timed one a second earlier, written
-    // as the UTC DATE-TIME the spec requires when DTSTART is a DATE-TIME.
-    if (master.allDay) {
-        const QDate last = from.date().addDays(-1);
-        icaltimetype u = icaltime_null_date();
-        u.year = last.year(); u.month = last.month(); u.day = last.day();
-        u.is_date = 1;
-        rule->until = u;
-    } else {
-        const QDateTime last = from.addSecs(-1).toUTC();
-        icaltimetype u = icaltime_null_time();
-        u.year   = last.date().year();
-        u.month  = last.date().month();
-        u.day    = last.date().day();
-        u.hour   = last.time().hour();
-        u.minute = last.time().minute();
-        u.second = last.time().second();
-        u.is_date = 0;
-        u.zone    = icaltimezone_get_utc_timezone();
-        rule->until = u;
-    }
-    // COUNT and UNTIL are mutually exclusive; a surviving COUNT would win.
-    rule->count = 0;
-    icalproperty_set_rrule(rrule, rule);
-
-    // Drop overrides at or after the cut. expandRange emits overrides
-    // independently of their master, so leaving them would keep exactly the
-    // occurrences the user just asked to remove.
-    icalcomponent* c = icalcomponent_get_first_component(root.get(), ICAL_VEVENT_COMPONENT);
-    while (c) {
-        icalcomponent* next = icalcomponent_get_next_component(root.get(), ICAL_VEVENT_COMPONENT);
-        icalproperty* rid = icalcomponent_get_first_property(c, ICAL_RECURRENCEID_PROPERTY);
-        if (rid && QString::fromUtf8(icalcomponent_get_uid(c)) == master.uid) {
-            const icaltimetype t = icalproperty_get_recurrenceid(rid);
-            const QDateTime at(QDate(t.year, t.month, t.day),
-                               t.is_date ? QTime(0, 0) : QTime(t.hour, t.minute, t.second),
-                               QTimeZone::LocalTime);
-            if (at >= from) {
-                icalcomponent_remove_component(root.get(), c);
-                icalcomponent_free(c);
-            }
+    const auto occurrences = IcalParser::expandRange({master}, occurrenceStart.date(), occurrenceStart.date());
+    QVariantMap selected;
+    for (const auto& occurrence : occurrences) {
+        const auto values = occurrence.toMap();
+        if (values.value(QStringLiteral("start")).toDateTime() == occurrenceStart) {
+            selected = values;
+            break;
         }
-        c = next;
     }
-
-    const QString text = IcalParser::serializeComponent(root.get());
-    if (text.isEmpty()) {
-        if (errorOut) *errorOut = QStringLiteral("Serialise failed");
+    if (selected.isEmpty()) {
+        if (errorOut) *errorOut = QStringLiteral("The selected occurrence no longer exists");
         return false;
     }
-    return Atomic::writeFile(master.sourceFile, text.toUtf8(), errorOut);
+    for (auto it = fields.cbegin(); it != fields.cend(); ++it) selected.insert(it.key(), it.value());
+    // RECURRENCE-ID retains the value type of the original series even if
+    // the replacement changes from a timed to an all-day event or vice versa.
+    selected.remove(QStringLiteral("recurrenceId"));
+    selected.insert(QStringLiteral("recurrence"), QStringLiteral("none"));
+    auto root = IcalParser::parseToComponent(IcalParser::buildIcsString(selected).toUtf8());
+    auto* event = root ? findMasterVevent(root.get(), master.uid) : nullptr;
+    if (!event) {
+        if (errorOut) *errorOut = QStringLiteral("Cannot build the new occurrence");
+        return false;
+    }
+    icalcomponent_add_property(event, icalproperty_new_recurrenceid(
+        IcalParser::qDateTimeToIcalTime(occurrenceStart, master.allDay)));
+    const auto uid = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    return CalendarChanges{}.commit(errorOut, newIcsPath(master.calendar, uid), root.get());
 }
 
 bool CalendarStore::deleteFutureOccurrences(const Event& master, const QDateTime& from,
-                                            QString* errorOut)
-{
-    // Cutting at or before the first occurrence leaves nothing behind, so the
-    // honest result is deleting the series rather than an empty stub.
-    if (from <= master.start) return deleteWholeSeries(master, errorOut);
-    return truncateSeriesBefore(master, from, errorOut);
+                                            QString* errorOut) {
+    if (from == master.start) return deleteWholeSeries(master, errorOut);
+    return changeFutureOccurrences(master, from, nullptr, errorOut);
 }
 
 bool CalendarStore::editFutureOccurrences(const Event& master, const QVariantMap& fields,
-                                          const QDateTime& from, QString* errorOut)
-{
-    // Editing from the first occurrence onwards IS editing the whole series;
-    // splitting would leave an empty master behind.
-    if (from <= master.start) return editAllInPlace(master, fields, errorOut);
+                                          const QDateTime& from, QString* errorOut) {
+    if (from == master.start) return editAllInPlace(master, fields, errorOut);
+    return changeFutureOccurrences(master, from, &fields, errorOut);
+}
 
-    if (!truncateSeriesBefore(master, from, errorOut)) return false;
-
-    // The tail becomes its own series: a new VEVENT with a new UID, the same
-    // recurrence, anchored at the occurrence the user was looking at.
-    QVariantMap tail = fields;
-    tail.remove(QStringLiteral("uid"));
-    tail.insert(QStringLiteral("uid"),
-                QUuid::createUuid().toString(QUuid::WithoutBraces) +
-                QStringLiteral("@quickshell"));
-    if (!tail.contains(QStringLiteral("recurrence")))
-        tail.insert(QStringLiteral("recurrence"), toString(master.recurrence));
-    if (!tail.contains(QStringLiteral("allDay")))
-        tail.insert(QStringLiteral("allDay"), master.allDay);
-    if (!tail.value(QStringLiteral("start")).toDateTime().isValid()) {
-        tail.insert(QStringLiteral("start"), from);
-        tail.insert(QStringLiteral("end"), from.addSecs(master.start.secsTo(master.end)));
-    }
-    if (!tail.contains(QStringLiteral("calendar")))
-        tail.insert(QStringLiteral("calendar"), master.calendar);
-
-    const QString text = IcalParser::buildIcsString(tail);
-    if (text.isEmpty()) {
-        if (errorOut) *errorOut = QStringLiteral("Failed to build the split series");
+bool CalendarStore::changeFutureOccurrences(const Event& master, const QDateTime& from,
+                                           const QVariantMap* fields, QString* errorOut) {
+    if (from <= master.start) {
+        if (errorOut) *errorOut = QStringLiteral("The selected occurrence predates the series");
         return false;
     }
-    const QString path = newIcsPath(tail.value(QStringLiteral("calendar")).toString(),
-                                    tail.value(QStringLiteral("uid")).toString());
-    if (path.isEmpty()) {
-        if (errorOut) *errorOut = QStringLiteral("Calendar path not resolvable");
+    const auto occurrences = IcalParser::expandRange({master}, from.date(), from.date());
+    if (std::none_of(occurrences.begin(), occurrences.end(), [&](const QVariant& occurrence) {
+            return occurrence.toMap().value(QStringLiteral("start")).toDateTime() == from;
+        })) {
+        if (errorOut) *errorOut = QStringLiteral("The selected occurrence no longer exists");
         return false;
     }
-    return Atomic::writeFile(path, text.toUtf8(), errorOut);
+    if (fields) {
+        const auto start = fields->value(QStringLiteral("start"), from).toDateTime();
+        const bool allDay = fields->value(QStringLiteral("allDay"), master.allDay).toBool();
+        const auto recurrence = fields->value(QStringLiteral("recurrence"), toString(master.recurrence)).toString();
+        if (start != from || allDay != master.allDay || recurrenceFromString(recurrence) != master.recurrence) {
+            const auto future = [&](const QDateTime& date) { return date >= from; };
+            const bool hasFutureOverrides = std::any_of(m_events.cbegin(), m_events.cend(), [&](const Event& ev) {
+                return ev.calendar == master.calendar && ev.uid == master.uid && ev.isOverride() && future(ev.recurrenceId);
+            });
+            if (hasFutureOverrides || std::any_of(master.exdates.cbegin(), master.exdates.cend(), future)
+                    || std::any_of(master.rdates.cbegin(), master.rdates.cend(), future)) {
+                if (errorOut) *errorOut = QStringLiteral("Changing the schedule would invalidate existing recurrence exceptions");
+                return false;
+            }
+        }
+    }
+
+    CalendarChanges changes;
+    auto* root = changes.load(master.sourceFile, errorOut);
+    auto* series = root ? findMasterVevent(root, master.uid) : nullptr;
+    auto* property = series ? icalcomponent_get_first_property(series, ICAL_RRULE_PROPERTY) : nullptr;
+    auto* rule = property ? icalproperty_get_rrule(property) : nullptr;
+    if (!rule || icalcomponent_count_properties(series, ICAL_RRULE_PROPERTY) != 1) {
+        if (errorOut) *errorOut = QStringLiteral("Cannot split a series without exactly one recurrence rule");
+        return false;
+    }
+
+    auto* startProperty = icalcomponent_get_first_property(series, ICAL_DTSTART_PROPERTY);
+    auto start = icalcomponent_get_dtstart(series);
+    if (startProperty) {
+        if (auto* zone = icalproperty_get_first_parameter(startProperty, ICAL_TZID_PARAMETER))
+            start.zone = IcalParser::resolveTimezone(QString::fromUtf8(icalparameter_get_tzid(zone)), root);
+    }
+    int headCount = 0;
+    if (rule->count > 0) {
+        auto iterator = ical::wrapRecurIter(icalrecur_iterator_new(rule, start));
+        if (!iterator) {
+            if (errorOut) *errorOut = QStringLiteral("Cannot expand the recurrence rule");
+            return false;
+        }
+        for (;;) {
+            const auto next = icalrecur_iterator_next(iterator.get());
+            if (icaltime_is_null_time(next) || IcalParser::icalTimeToQDateTime(next) >= from) break;
+            if (++headCount >= 100000 || QThread::currentThread()->isInterruptionRequested()) {
+                if (errorOut) *errorOut = QStringLiteral("Recurrence limit exceeded while splitting the series");
+                return false;
+            }
+        }
+        if (headCount <= 0 || (fields && headCount >= rule->count)) {
+            if (errorOut) *errorOut = QStringLiteral("No recurring instance at the split point");
+            return false;
+        }
+    }
+
+    const QString tailUid = QUuid::createUuid().toString(QUuid::WithoutBraces) + QStringLiteral("@quickshell");
+    auto tailRoot = ical::wrapComponent(nullptr);
+    if (fields) {
+        tailRoot = ical::wrapComponent(icalcomponent_clone(root));
+        if (!tailRoot) {
+            if (errorOut) *errorOut = QStringLiteral("Cannot copy the original series");
+            return false;
+        }
+        auto* tail = findMasterVevent(tailRoot.get(), master.uid);
+        for (auto* event = icalcomponent_get_first_component(tailRoot.get(), ICAL_ANY_COMPONENT);
+             event;) {
+            auto* next = icalcomponent_get_next_component(tailRoot.get(), ICAL_ANY_COMPONENT);
+            if (event != tail && icalcomponent_isa(event) != ICAL_VTIMEZONE_COMPONENT)
+                removeEvent(tailRoot.get(), event);
+            event = next;
+        }
+        icalcomponent_set_uid(tail, tailUid.toUtf8().constData());
+        auto* tailProperty = icalcomponent_get_first_property(tail, ICAL_RRULE_PROPERTY);
+        auto* tailRule = icalproperty_get_rrule(tailProperty);
+        if (tailRule->count > 0) {
+            tailRule->count -= headCount;
+            icalproperty_set_rrule(tailProperty, tailRule);
+        }
+        QVariantMap values = *fields;
+        if (!values.contains(QStringLiteral("start"))) {
+            values.insert(QStringLiteral("start"), from);
+            values.insert(QStringLiteral("end"), master.allDay
+                ? from.addDays(master.start.date().daysTo(master.end.date()))
+                : from.addSecs(master.start.secsTo(master.end)));
+        }
+        applyMasterFields(tailRoot.get(), tail, master, values, false);
+    }
+
+    if (rule->count > 0) {
+        rule->count = headCount;
+    } else {
+        const auto last = master.allDay ? from.addDays(-1) : from.addSecs(-1);
+        rule->until = IcalParser::qDateTimeToIcalTime(last, master.allDay);
+    }
+    icalproperty_set_rrule(property, rule);
+
+    auto partitionDates = [&](icalcomponent* calendar, icalcomponent* event, bool keepFuture) {
+        for (const auto kind : {ICAL_EXDATE_PROPERTY, ICAL_RDATE_PROPERTY}) {
+            for (auto* p = icalcomponent_get_first_property(event, kind); p;) {
+                auto* next = icalcomponent_get_next_property(event, kind);
+                icaltimetype date;
+                if (kind == ICAL_EXDATE_PROPERTY) {
+                    date = icalproperty_get_exdate(p);
+                } else {
+                    const auto value = icalproperty_get_rdate(p);
+                    date = icaltime_is_null_time(value.time) ? value.period.start : value.time;
+                }
+                const auto when = propertyDate(p, date, calendar);
+                if (when.isValid() && (when >= from) != keepFuture) {
+                    icalcomponent_remove_property(event, p);
+                    icalproperty_free(p);
+                }
+                p = next;
+            }
+        }
+    };
+    partitionDates(root, series, false);
+    if (tailRoot) partitionDates(tailRoot.get(), findMasterVevent(tailRoot.get(), tailUid), true);
+
+    for (const auto& item : m_events) {
+        if (item.calendar != master.calendar || item.uid != master.uid || !item.isOverride()
+                || item.recurrenceId < from)
+            continue;
+        auto* calendar = changes.load(item.sourceFile, errorOut);
+        if (!calendar) return false;
+        auto* event = findOverrideVevent(calendar, item.uid, item.recurrenceId);
+        if (!event) {
+            if (errorOut) *errorOut = QStringLiteral("A recurrence override changed on disk");
+            return false;
+        }
+        if (tailRoot && calendar == root) {
+            auto* copy = icalcomponent_clone(event);
+            if (!copy) {
+                if (errorOut) *errorOut = QStringLiteral("Cannot copy the recurrence override");
+                return false;
+            }
+            icalcomponent_set_uid(copy, tailUid.toUtf8().constData());
+            icalcomponent_add_component(tailRoot.get(), copy);
+            removeEvent(calendar, event);
+        } else if (tailRoot) {
+            icalcomponent_set_uid(event, tailUid.toUtf8().constData());
+        } else {
+            removeEvent(calendar, event);
+        }
+    }
+    return changes.commit(errorOut, fields ? newIcsPath(master.calendar, tailUid) : QString(), tailRoot.get());
 }
 
 bool CalendarStore::deleteWholeSeries(const Event& master, QString* errorOut) {
-    // Overrides may live in separate files — leaving them behind kept
-    // deleted series rendering forever with no way to remove them.
-    QSet<QString> files;
-    files.insert(master.sourceFile);
-    for (const Event& ev : m_events)
-        if (ev.uid == master.uid) files.insert(ev.sourceFile);
-
-    bool allOk = true;
-    for (const QString& f : files) {
-        if (!removeUidFromFile(f, master.uid, errorOut)) allOk = false;
+    CalendarChanges changes;
+    QSet<QString> paths{master.sourceFile};
+    for (const auto& event : m_events)
+        if (event.calendar == master.calendar && event.uid == master.uid) paths.insert(event.sourceFile);
+    for (const auto& path : paths) {
+        auto* root = changes.load(path, errorOut);
+        if (!root) return false;
+        for (auto* event = icalcomponent_get_first_component(root, ICAL_VEVENT_COMPONENT); event;) {
+            auto* next = icalcomponent_get_next_component(root, ICAL_VEVENT_COMPONENT);
+            if (QString::fromUtf8(icalcomponent_get_uid(event)) == master.uid) removeEvent(root, event);
+            event = next;
+        }
     }
-    return allOk;
+    return changes.commit(errorOut);
 }
 
-bool CalendarStore::deleteSingleOccurrence(const Event& master,
-                                           const QDateTime& occurrenceStart,
-                                           QString* errorOut)
-{
-    QFile in(master.sourceFile);
-    if (!in.open(QIODevice::ReadOnly | QIODevice::Text)) {
-        if (errorOut) *errorOut = QStringLiteral("Cannot read ") + master.sourceFile;
+bool CalendarStore::deleteSingleOccurrence(const Event& master, const QDateTime& occurrenceStart,
+                                           QString* errorOut) {
+    CalendarChanges changes;
+    auto* root = changes.load(master.sourceFile, errorOut);
+    auto* series = root ? findMasterVevent(root, master.uid) : nullptr;
+    if (!series || !addExdate(root, series, master, occurrenceStart)) {
+        if (errorOut && errorOut->isEmpty()) *errorOut = QStringLiteral("Cannot exclude the original occurrence");
         return false;
     }
-    QByteArray data = in.readAll();
-    in.close();
-
-    ical::ComponentPtr root = IcalParser::parseToComponent(data);
-    if (!root) {
-        if (errorOut) *errorOut = QStringLiteral("Parse error in ") + master.sourceFile;
-        return false;
-    }
-    icalcomponent* ve = findMasterVevent(root.get(), master.uid);
-    if (!ve) {
-        if (errorOut) *errorOut = QStringLiteral("Master VEVENT not found");
-        return false;
-    }
-    icaltimetype ex = IcalParser::qDateTimeToIcalTime(occurrenceStart, master.allDay);
-    icalcomponent_add_property(ve, icalproperty_new_exdate(ex));
-
-    const QString text = IcalParser::serializeComponent(root.get());
-    if (text.isEmpty()) {
-        if (errorOut) *errorOut = QStringLiteral("Serialise failed");
-        return false;
-    }
-    return Atomic::writeFile(master.sourceFile, text.toUtf8(), errorOut);
+    return changes.commit(errorOut);
 }
 
 // ── FSW handling ──────────────────────────────────────────────────────

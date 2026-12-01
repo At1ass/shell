@@ -31,6 +31,8 @@ ShellRoot {
         ServiceBootstrap.init()
         HyprlandWindowService.init()
     }
+    Component.onDestruction: AppConfig.finishStateShutdown()
+
     LazyLoader {
         active: AppConfig.moduleEnabled("popouts")
         Popouts.Popouts {}

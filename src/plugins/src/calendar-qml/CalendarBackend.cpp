@@ -129,6 +129,13 @@ QString CalendarBackend::deleteEvent(const QString& uid, const QString& scope,
                                   const QDateTime& occurrenceStart,
                                   const QDateTime& recurrenceId)
 {
+    return deleteCalendarEvent({}, uid, scope, occurrenceStart, recurrenceId);
+}
+
+QString CalendarBackend::deleteCalendarEvent(const QString& calendar, const QString& uid,
+                                          const QString& scope, const QDateTime& occurrenceStart,
+                                          const QDateTime& recurrenceId)
+{
     const auto requestId = QUuid::createUuid().toString(QUuid::WithoutBraces);
     m_mutations.enqueue(requestId);
     setLoading(true);
@@ -136,7 +143,8 @@ QString CalendarBackend::deleteEvent(const QString& uid, const QString& scope,
                               Q_ARG(QString, uid),
                               Q_ARG(QString, scope),
                               Q_ARG(QDateTime, occurrenceStart),
-                              Q_ARG(QDateTime, recurrenceId));
+                              Q_ARG(QDateTime, recurrenceId),
+                              Q_ARG(QString, calendar));
     return requestId;
 }
 
