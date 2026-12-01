@@ -834,6 +834,9 @@ recipe с git+file://#commit, не меняя публичные HTTPS source и
 Новые внешние команды/импорты/ELF зависимости сверять с depends/optdepends и
 матрицей README; обязательная linked library не становится optional от выключения
 UI-модуля. Никаких install hooks для включения системных служб/гритера.
+Для shell и greeter зависимость pacman — `quickshell` без оператора версии.
+`quickshell-git` объявляет это имя в `provides` без версии, а минимальная
+поддерживаемая версия движка 0.3.2 указана в README.
 
 Миграцию выполняет tools/migrate-installed.py: dry-run по умолчанию, sudo до
 остановки, lock-state до и после auth, остановка shell до замены .so, backup и

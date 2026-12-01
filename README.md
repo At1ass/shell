@@ -77,7 +77,7 @@ not a promise of compatibility with future breaking compositor/framework changes
 
 | Category | Required packages | Reason |
 |---|---|---|
-| Shell engine | `quickshell>=0.3.2`, `hyprland>=0.56` | Native QS modules including Networking, Bluetooth, PipeWire, PAM, Polkit and Hyprland; compositor Lua IPC and focus grabs |
+| Shell engine | `quickshell` or its `quickshell-git` provider (0.3.2+), `hyprland>=0.56` | Native QS modules including Networking, Bluetooth, PipeWire, PAM, Polkit and Hyprland; compositor Lua IPC and focus grabs |
 | QML runtime | `qt6-base`, `qt6-declarative`, `qt6-wayland`, `qt6-svg` | Controls, layouts, effects, LocalStorage, Wayland rendering and SVG application icons |
 | Native plugins | matching `at1ass-shell-plugins-git` | All seven QML modules are shipped as one versioned set |
 | Plugin shared libraries | `glibc`, `libgcc`, `libstdc++`, `qt6-base`, `qt6-declarative`, `libical>=4.0`, `libqalculate`, `lm_sensors`, `glib2`, `libsecret` | Direct native linkage; in this package SystemMonitor is built with libsensors, so lm_sensors is required at runtime |
